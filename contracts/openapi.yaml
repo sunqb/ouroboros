@@ -1,0 +1,749 @@
+openapi: 3.1.0
+info:
+  title: Ouroboros Control Plane API
+  version: 0.1.0
+  description: >
+    Contract-First specification for the Ouroboros Web-driven autonomous coding,
+    verification, ephemeral preview, and protected merge control plane.
+servers:
+  - url: /api/v1
+paths:
+  /health:
+    get:
+      summary: Health check
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+  /settings:
+    get:
+      summary: Get runtime configuration settings
+      responses:
+        "200":
+          description: Current active settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SettingsResponse"
+    put:
+      summary: Hot-switch active AgentAdapter and persist to config file when configured
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateSettingsRequest"
+      responses:
+        "200":
+          description: Updated settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SettingsResponse"
+        "400":
+          description: Invalid agent adapter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /projects:
+    get:
+      summary: List saved project repositories
+      responses:
+        "200":
+          description: Project list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ProjectRepo"
+    post:
+      summary: Register a reusable project repository
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateProjectRequest"
+      responses:
+        "201":
+          description: Created project
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectRepo"
+  /projects/{id}:
+    delete:
+      summary: Delete a saved project repository
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Deleted
+  /work-items:
+    get:
+      summary: List work items
+      responses:
+        "200":
+          description: Work item list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/WorkItem"
+    post:
+      summary: Create a work item and start its lifecycle according to mode
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateWorkItemRequest"
+      responses:
+        "201":
+          description: Created work item
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItem"
+        "400":
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /work-items/{id}:
+    get:
+      summary: Get work item details
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Work item detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItem"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete a work item and clean up workspace, sandbox, and preview
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Deleted
+  /work-items/{id}/rerun:
+    post:
+      summary: Clone and rerun an existing work item
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "201":
+          description: Rerun work item created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItem"
+  /work-items/{id}/events:
+    get:
+      summary: Stream work item events over SSE (history replay + live updates)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: text/event-stream of WorkItemEvent JSON payloads
+  /work-items/{id}/approve-spec:
+    post:
+      summary: Approve spec plan in gated mode (SpecPending -> SpecApproved -> Coding)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Updated work item
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItem"
+        "409":
+          description: Invalid state transition
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /work-items/{id}/approve-review:
+    post:
+      summary: Approve verified preview and execute protected idempotent Merge Gate
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApproveReviewRequest"
+      responses:
+        "200":
+          description: Merged work item (or idempotent Done replay)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItem"
+        "409":
+          description: Invalid state, SHA mismatch, or merge conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /work-items/{id}/request-changes:
+    post:
+      summary: Reject preview with feedback and return to coding iteration
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RequestChangesRequest"
+      responses:
+        "200":
+          description: Updated work item
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItem"
+  /work-items/{id}/unblock:
+    post:
+      summary: Unblock a Blocked work item with human guidance and reset retry budget
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UnblockRequest"
+      responses:
+        "200":
+          description: Updated work item
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItem"
+  /work-items/{id}/mark-failed:
+    post:
+      summary: Mark a Blocked work item as terminal Failed
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Failed work item
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItem"
+  /work-items/{id}/cancel:
+    post:
+      summary: Cancel any non-terminal work item and reclaim sandbox and preview resources
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Canceled work item
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItem"
+  /work-items/{id}/preview-screenshot:
+    get:
+      summary: Return current ephemeral preview screenshot evidence image
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Image binary (SVG or PNG)
+        "404":
+          description: Screenshot unavailable
+  /work-items/{id}/artifacts/{name}:
+    get:
+      summary: Return archived delivery screenshot or runtime evidence artifact for a completed work item
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Artifact image binary (PNG, JPG, WebP, or SVG)
+        "400":
+          description: Invalid artifact filename
+        "404":
+          description: Artifact not found
+  /work-items/{id}/files:
+    get:
+      summary: List workspace directory tree with git changed markers
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Workspace file tree
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileTreeResponse"
+  /work-items/{id}/file:
+    get:
+      summary: Read workspace file content safely
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: File content
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileContentResponse"
+        "400":
+          description: Invalid or unsafe path
+components:
+  schemas:
+    Mode:
+      type: string
+      enum: [gated, auto]
+    Phase:
+      type: string
+      enum:
+        - Draft
+        - SpecPending
+        - SpecApproved
+        - Coding
+        - Verifying
+        - ReviewPending
+        - Blocked
+        - Merging
+        - Done
+        - Failed
+        - Canceled
+    SourceKind:
+      type: string
+      description: Phase 1 supports web; Phase 2 will extend to feishu_doc and google_doc via SourceAdapter.
+      enum: [web]
+    AgentAdapter:
+      type: string
+      description: Phase 1 coding agent adapters (claude, codex, pi, dsh, plus mock for offline tests).
+      enum: [claude, codex, pi, dsh, mock]
+    WorkItemType:
+      type: string
+      description: Work item classification (feature iteration vs bugfix).
+      enum: [feature, bugfix]
+    WorkItemSource:
+      type: object
+      required: [kind]
+      properties:
+        kind:
+          $ref: "#/components/schemas/SourceKind"
+        externalRef:
+          type: string
+        snapshotRev:
+          type: string
+    WorkItem:
+      type: object
+      required:
+        - id
+        - title
+        - description
+        - repoUrl
+        - targetBranch
+        - workBranch
+        - mode
+        - phase
+        - source
+        - specApproved
+        - sandboxLease
+        - previewActive
+        - mergeCount
+        - retries
+        - maxRetries
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        description:
+          type: string
+        repoUrl:
+          type: string
+        targetBranch:
+          type: string
+        workBranch:
+          type: string
+        parentWorkItemId:
+          type: string
+        itemType:
+          $ref: "#/components/schemas/WorkItemType"
+        mode:
+          $ref: "#/components/schemas/Mode"
+        phase:
+          $ref: "#/components/schemas/Phase"
+        agentAdapter:
+          type: string
+        source:
+          $ref: "#/components/schemas/WorkItemSource"
+        specPlan:
+          type: string
+        specApproved:
+          type: boolean
+        sandboxLease:
+          type: boolean
+        previewActive:
+          type: boolean
+        previewUrl:
+          type: string
+        previewScreenshotUrl:
+          type: string
+        headSha:
+          type: string
+        verifiedSha:
+          type: string
+        reviewApprovedSha:
+          type: string
+        mergedSha:
+          type: string
+        mergeCount:
+          type: integer
+        retries:
+          type: integer
+        maxRetries:
+          type: integer
+        diff:
+          type: string
+        verifyReport:
+          type: string
+        blockedReason:
+          type: string
+        reviewFeedback:
+          type: string
+        steps:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExecutionStep"
+        artifacts:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkItemArtifact"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    WorkItemEvent:
+      type: object
+      required: [seq, workItemId, timestamp, phase, kind, message]
+      properties:
+        seq:
+          type: integer
+        workItemId:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+        phase:
+          $ref: "#/components/schemas/Phase"
+        kind:
+          type: string
+          enum: [status, log, verify, preview, merge, error]
+        message:
+          type: string
+    CreateWorkItemRequest:
+      type: object
+      required: [title, description, repoUrl, mode]
+      properties:
+        title:
+          type: string
+        description:
+          type: string
+        repoUrl:
+          type: string
+        targetBranch:
+          type: string
+          default: main
+        autoInitRepo:
+          type: boolean
+          default: false
+          description: Auto-initialize plain local directory or 0-commit repo before starting workflow.
+        mode:
+          $ref: "#/components/schemas/Mode"
+        maxRetries:
+          type: integer
+          default: 2
+        source:
+          $ref: "#/components/schemas/WorkItemSource"
+        parentWorkItemId:
+          type: string
+          description: Optional completed/parent work item ID to continue iterating upon.
+        itemType:
+          $ref: "#/components/schemas/WorkItemType"
+    ApproveReviewRequest:
+      type: object
+      properties:
+        expectedSha:
+          type: string
+    RequestChangesRequest:
+      type: object
+      required: [feedback]
+      properties:
+        feedback:
+          type: string
+    UnblockRequest:
+      type: object
+      properties:
+        note:
+          type: string
+        agentAdapter:
+          $ref: "#/components/schemas/AgentAdapter"
+    HealthResponse:
+      type: object
+      required: [status, sandboxDriver, agentAdapter]
+      properties:
+        status:
+          type: string
+        sandboxDriver:
+          type: string
+        agentAdapter:
+          $ref: "#/components/schemas/AgentAdapter"
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+    SettingsResponse:
+      type: object
+      required: [agentAdapter, sandboxDriver, supportedAgents]
+      properties:
+        agentAdapter:
+          $ref: "#/components/schemas/AgentAdapter"
+        sandboxDriver:
+          type: string
+        configPath:
+          type: string
+        supportedAgents:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentAdapter"
+    UpdateSettingsRequest:
+      type: object
+      required: [agentAdapter]
+      properties:
+        agentAdapter:
+          $ref: "#/components/schemas/AgentAdapter"
+    FileTreeNode:
+      type: object
+      required: [name, path, isDir, changed]
+      properties:
+        name:
+          type: string
+        path:
+          type: string
+        isDir:
+          type: boolean
+        size:
+          type: integer
+        changed:
+          type: boolean
+        children:
+          type: array
+          items:
+            $ref: "#/components/schemas/FileTreeNode"
+    FileTreeResponse:
+      type: object
+      required: [workItemId, truncated, nodes]
+      properties:
+        workItemId:
+          type: string
+        truncated:
+          type: boolean
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/FileTreeNode"
+    FileContentResponse:
+      type: object
+      required: [path, content, size, truncated]
+      properties:
+        path:
+          type: string
+        content:
+          type: string
+        size:
+          type: integer
+        truncated:
+          type: boolean
+    ExecutionStep:
+      type: object
+      required: [id, name, phase, command, status, exitCode, startedAt, durationMs]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        phase:
+          $ref: "#/components/schemas/Phase"
+        command:
+          type: string
+        status:
+          type: string
+          enum: [running, passed, failed]
+        exitCode:
+          type: integer
+        startedAt:
+          type: string
+          format: date-time
+        finishedAt:
+          type: string
+          format: date-time
+        durationMs:
+          type: integer
+        output:
+          type: string
+    WorkItemArtifact:
+      type: object
+      required: [id, name, title, kind, url, contentType, size, createdAt]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        title:
+          type: string
+        kind:
+          type: string
+          enum: [runtime_preview, workspace_screenshot]
+        url:
+          type: string
+        contentType:
+          type: string
+        sourcePath:
+          type: string
+        size:
+          type: integer
+        createdAt:
+          type: string
+          format: date-time
+    ProjectRepo:
+      type: object
+      required: [id, name, repoUrl, targetBranch, autoInitRepo, createdAt]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        repoUrl:
+          type: string
+        targetBranch:
+          type: string
+        autoInitRepo:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+    CreateProjectRequest:
+      type: object
+      required: [name, repoUrl]
+      properties:
+        name:
+          type: string
+        repoUrl:
+          type: string
+        targetBranch:
+          type: string
+        autoInitRepo:
+          type: boolean

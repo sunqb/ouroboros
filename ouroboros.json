@@ -1,0 +1,9 @@
+{
+  "addr": "127.0.0.1:8080",
+  "dataDir": ".ouroboros-data",
+  "webDir": "./web/dist",
+  "sandboxDriver": "local",
+  "agentAdapter": "dsh",
+  "dockerImage": "alpine:3.20",
+  "dshProfile": "headless"
+}

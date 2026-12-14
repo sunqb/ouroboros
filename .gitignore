@@ -1,0 +1,10 @@
+logs/
+artifacts/
+web/node_modules/
+web/dist/
+backend/bin/
+.ouroboros-data/
+*.log
+.DS_Store
+.agents/
+.claude/
