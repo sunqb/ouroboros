@@ -32,6 +32,7 @@ vars == <<
 
 Phases == {
   "Draft",
+  "Queued",
   "SpecPending",
   "SpecApproved",
   "Coding",
@@ -59,14 +60,19 @@ Init ==
   /\ mergeCount = 0
   /\ mergedSha = 0
 
-StartGated ==
+Enqueue ==
   /\ phase = "Draft"
+  /\ phase' = "Queued"
+  /\ UNCHANGED <<mode, specApproved, sandboxLease, previewActive, headSha, verifiedSha, reviewApprovedSha, retries, mergeCount, mergedSha>>
+
+DequeueGated ==
+  /\ phase = "Queued"
   /\ mode = "gated"
   /\ phase' = "SpecPending"
   /\ UNCHANGED <<mode, specApproved, sandboxLease, previewActive, headSha, verifiedSha, reviewApprovedSha, retries, mergeCount, mergedSha>>
 
-StartAuto ==
-  /\ phase = "Draft"
+DequeueAuto ==
+  /\ phase = "Queued"
   /\ mode = "auto"
   /\ phase' = "Coding"
   /\ sandboxLease' = TRUE
@@ -135,6 +141,13 @@ VerifyFailExhausted ==
   /\ previewActive' = FALSE
   /\ phase' = "Blocked"
   /\ UNCHANGED <<mode, specApproved, sandboxLease, headSha, verifiedSha, reviewApprovedSha, retries, mergeCount, mergedSha>>
+
+VerifySandboxBlocked ==
+  /\ phase = "Verifying"
+  /\ previewActive' = FALSE
+  /\ sandboxLease' = FALSE
+  /\ phase' = "Blocked"
+  /\ UNCHANGED <<mode, specApproved, headSha, verifiedSha, reviewApprovedSha, retries, mergeCount, mergedSha>>
 
 HumanUnblockRetry ==
   /\ phase = "Blocked"
@@ -219,8 +232,9 @@ StutterOnTerminal ==
   /\ UNCHANGED vars
 
 Next ==
-  \/ StartGated
-  \/ StartAuto
+  \/ Enqueue
+  \/ DequeueGated
+  \/ DequeueAuto
   \/ ApproveSpec
   \/ StartCoding
   \/ FinishCoding
@@ -229,6 +243,7 @@ Next ==
   \/ VerifyPassAuto
   \/ VerifyFailRetry
   \/ VerifyFailExhausted
+  \/ VerifySandboxBlocked
   \/ HumanUnblockRetry
   \/ HumanRequestChanges
   \/ HumanApproveReview
@@ -268,6 +283,9 @@ IdempotentMerge ==
 
 NoResourceLeakOnTerminal ==
   phase \in TerminalPhases => (sandboxLease = FALSE /\ previewActive = FALSE)
+
+QueuedHasNoResources ==
+  phase = "Queued" => (sandboxLease = FALSE /\ previewActive = FALSE /\ mergeCount = 0)
 
 SandboxLeaseOnlyInCoding ==
   sandboxLease => phase = "Coding"

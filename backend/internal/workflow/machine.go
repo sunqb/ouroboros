@@ -77,10 +77,19 @@ func commitAndCheck(next State) (State, error) {
 	return next, nil
 }
 
-// Start maps StartGated / StartAuto in specs/TaskLifecycle.tla.
-func Start(s State) (State, error) {
+// Enqueue maps Enqueue in specs/TaskLifecycle.tla.
+func Enqueue(s State) (State, error) {
 	if s.Phase != domain.PhaseDraft {
-		return State{}, transitionError("start", s, "expected Draft")
+		return State{}, transitionError("enqueue", s, "expected Draft")
+	}
+	s.Phase = domain.PhaseQueued
+	return commitAndCheck(s)
+}
+
+// Dequeue maps DequeueGated / DequeueAuto in specs/TaskLifecycle.tla.
+func Dequeue(s State) (State, error) {
+	if s.Phase != domain.PhaseQueued {
+		return State{}, transitionError("dequeue", s, "expected Queued")
 	}
 	switch s.Mode {
 	case domain.ModeGated:
@@ -89,9 +98,18 @@ func Start(s State) (State, error) {
 		s.Phase = domain.PhaseCoding
 		s.SandboxLease = true
 	default:
-		return State{}, transitionError("start", s, "invalid mode")
+		return State{}, transitionError("dequeue", s, "invalid mode")
 	}
 	return commitAndCheck(s)
+}
+
+// Start preserves one-shot Draft -> Active transition by chaining Enqueue and Dequeue.
+func Start(s State) (State, error) {
+	queued, err := Enqueue(s)
+	if err != nil {
+		return State{}, err
+	}
+	return Dequeue(queued)
 }
 
 // ApproveSpec maps ApproveSpec in specs/TaskLifecycle.tla.
@@ -172,6 +190,17 @@ func VerifyFail(s State) (State, error) {
 	} else {
 		s.Phase = domain.PhaseBlocked
 	}
+	return commitAndCheck(s)
+}
+
+// VerifySandboxBlocked maps VerifySandboxBlocked in specs/TaskLifecycle.tla.
+func VerifySandboxBlocked(s State) (State, error) {
+	if s.Phase != domain.PhaseVerifying {
+		return State{}, transitionError("verify-sandbox-blocked", s, "expected Verifying")
+	}
+	s.SandboxLease = false
+	s.PreviewActive = false
+	s.Phase = domain.PhaseBlocked
 	return commitAndCheck(s)
 }
 
@@ -326,6 +355,10 @@ func CheckInvariants(s State) error {
 
 	if domain.IsTerminalPhase(s.Phase) && (s.SandboxLease || s.PreviewActive) {
 		return fmt.Errorf("NoResourceLeakOnTerminal: phase=%s lease=%v preview=%v", s.Phase, s.SandboxLease, s.PreviewActive)
+	}
+
+	if s.Phase == domain.PhaseQueued && (s.SandboxLease || s.PreviewActive || s.MergeCount != 0) {
+		return fmt.Errorf("QueuedHasNoResources: lease=%v preview=%v mergeCount=%d", s.SandboxLease, s.PreviewActive, s.MergeCount)
 	}
 
 	if s.SandboxLease && s.Phase != domain.PhaseCoding {

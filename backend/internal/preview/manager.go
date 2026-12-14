@@ -25,14 +25,25 @@ var (
 )
 
 type Instance struct {
-	WorkItemID     string
-	URL            string
-	HeadSHA        string
-	ScreenshotData []byte
-	ContentType    string
-	server         *http.Server
-	cmd            *exec.Cmd
+	WorkItemID      string
+	URL             string
+	HeadSHA         string
+	ScreenshotData  []byte
+	ContentType     string
+	CaptureDegraded bool
+	CaptureWarning  string
+	server          *http.Server
+	cmd             *exec.Cmd
 }
+
+type SnapshotResult struct {
+	Data        []byte
+	ContentType string
+	Degraded    bool
+	Warning     string
+}
+
+var captureMu sync.Mutex
 
 type Manager struct {
 	mu        sync.Mutex
@@ -59,13 +70,18 @@ func (m *Manager) Start(ctx context.Context, workItemID, workspaceDir, headSHA s
 }
 
 // CaptureSnapshot starts an ephemeral preview briefly to capture screenshot evidence and immediately tears it down.
-func (m *Manager) CaptureSnapshot(ctx context.Context, workItemID, workspaceDir, headSHA string) ([]byte, string, error) {
+func (m *Manager) CaptureSnapshot(ctx context.Context, workItemID, workspaceDir, headSHA string) (SnapshotResult, error) {
 	inst, err := startEphemeral(ctx, workItemID, workspaceDir, headSHA)
 	if err != nil {
-		return nil, "", err
+		return SnapshotResult{}, err
 	}
 	stopInstance(inst)
-	return inst.ScreenshotData, inst.ContentType, nil
+	return SnapshotResult{
+		Data:        inst.ScreenshotData,
+		ContentType: inst.ContentType,
+		Degraded:    inst.CaptureDegraded,
+		Warning:     inst.CaptureWarning,
+	}, nil
 }
 
 func startEphemeral(ctx context.Context, workItemID, workspaceDir, headSHA string) (*Instance, error) {
@@ -115,9 +131,21 @@ func startEphemeral(ctx context.Context, workItemID, workspaceDir, headSHA strin
 	}
 
 	pageTitle, heading, statusCode := inspectPreview(previewURL)
-	shot, ctype := buildScreenshotEvidence(workItemID, previewURL, headSHA, pageTitle, heading, statusCode)
+	shot, ctype, degraded, warning := buildScreenshotEvidence(
+		ctx,
+		workItemID,
+		workspaceDir,
+		previewScript,
+		previewURL,
+		headSHA,
+		pageTitle,
+		heading,
+		statusCode,
+	)
 	inst.ScreenshotData = shot
 	inst.ContentType = ctype
+	inst.CaptureDegraded = degraded
+	inst.CaptureWarning = warning
 	return inst, nil
 }
 
@@ -233,23 +261,170 @@ func inspectPreview(url string) (string, string, int) {
 	return title, heading, resp.StatusCode
 }
 
-func buildScreenshotEvidence(workItemID, url, sha, pageTitle, heading string, statusCode int) ([]byte, string) {
-	if cmdTpl := strings.TrimSpace(os.Getenv("OUROBOROS_PREVIEW_SCREENSHOT_CMD")); cmdTpl != "" {
-		tmpPNG, err := os.CreateTemp("", "ouroboros-shot-*.png")
-		if err == nil {
-			tmpPath := tmpPNG.Name()
-			_ = tmpPNG.Close()
-			defer func() { _ = os.Remove(tmpPath) }()
-			cmd := exec.Command("sh", "-c", cmdTpl)
-			cmd.Env = append(os.Environ(), "PREVIEW_URL="+url, "OUTPUT_PATH="+tmpPath)
-			if cmd.Run() == nil {
-				if data, readErr := os.ReadFile(tmpPath); readErr == nil && len(data) > 0 {
-					return data, "image/png"
-				}
+func hasWebUI(workspaceDir, previewScript string) bool {
+	if previewScript != "" {
+		return true
+	}
+	root := resolveStaticRoot(workspaceDir)
+	info, err := os.Stat(filepath.Join(root, "index.html"))
+	return err == nil && !info.IsDir()
+}
+
+func buildScreenshotEvidence(
+	ctx context.Context,
+	workItemID,
+	workspaceDir,
+	previewScript,
+	url,
+	sha,
+	pageTitle,
+	heading string,
+	statusCode int,
+) ([]byte, string, bool, string) {
+	degraded := false
+	warning := ""
+
+	if !hasWebUI(workspaceDir, previewScript) {
+		degraded = true
+		warning = "项目未包含 Web 界面入口（无 preview.sh / index.html），已降级为轻量摘要快照"
+	} else {
+		cmdTpl := strings.TrimSpace(os.Getenv("OUROBOROS_PREVIEW_SCREENSHOT_CMD"))
+		switch strings.ToLower(cmdTpl) {
+		case "off", "none", "svg":
+			degraded = true
+			warning = "已通过配置禁用真实浏览器截图，使用轻量摘要快照"
+		case "":
+			pngData, capErr := captureWithEgoBrowser(ctx, url)
+			if capErr == nil && len(pngData) > 0 {
+				return pngData, "image/png", false, ""
+			}
+			degraded = true
+			if capErr != nil {
+				warning = fmt.Sprintf("ego-browser 真实截图失败（%s），已降级为轻量摘要快照", shortenDiag(capErr.Error()))
+			} else {
+				warning = "ego-browser 未产出截图文件，已降级为轻量摘要快照"
+			}
+		default:
+			pngData, capErr := runCustomScreenshotCmd(ctx, cmdTpl, url)
+			if capErr == nil && len(pngData) > 0 {
+				return pngData, "image/png", false, ""
+			}
+			degraded = true
+			if capErr != nil {
+				warning = fmt.Sprintf("自定义截图命令失败（%s），已降级为轻量摘要快照", shortenDiag(capErr.Error()))
+			} else {
+				warning = "自定义截图命令未产出有效图片，已降级为轻量摘要快照"
 			}
 		}
 	}
 
+	svgBytes, svgType := renderFallbackSVG(workItemID, url, sha, pageTitle, heading, statusCode)
+	return svgBytes, svgType, degraded, warning
+}
+
+func shortenDiag(s string) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	if len([]rune(s)) > 140 {
+		r := []rune(s)
+		return string(r[:140]) + "..."
+	}
+	return s
+}
+
+func runCustomScreenshotCmd(ctx context.Context, cmdTpl, previewURL string) ([]byte, error) {
+	tmpPNG, err := os.CreateTemp("", "ouroboros-shot-*.png")
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := tmpPNG.Name()
+	_ = tmpPNG.Close()
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	capCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(capCtx, "sh", "-c", cmdTpl)
+	cmd.Env = append(os.Environ(), "PREVIEW_URL="+previewURL, "OUTPUT_PATH="+tmpPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		detail := strings.TrimSpace(string(out))
+		if detail != "" {
+			return nil, fmt.Errorf("%w: %s", err, detail)
+		}
+		return nil, err
+	}
+	data, err := os.ReadFile(tmpPath)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, errors.New("empty screenshot output")
+	}
+	return data, nil
+}
+
+func captureWithEgoBrowser(ctx context.Context, previewURL string) ([]byte, error) {
+	if _, err := exec.LookPath("ego-browser"); err != nil {
+		return nil, errors.New("未检测到 ego-browser CLI")
+	}
+	captureMu.Lock()
+	defer captureMu.Unlock()
+
+	tmpDir, err := os.MkdirTemp("", "ouroboros-ego-shot-*")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	outPath := filepath.Join(tmpDir, "preview.png")
+	script := fmt.Sprintf(`
+const PREVIEW_URL = %q;
+const OUTPUT_PATH = %q;
+let task = null;
+try {
+  task = await taskSpace("ouroboros-shot-" + Date.now());
+  const page = task.page("p1");
+  await page.goto(PREVIEW_URL);
+  await page.waitForTimeout(300);
+  try {
+    await page.screenshot({ path: OUTPUT_PATH });
+  } catch (err) {
+    const msg = String(err);
+    if (msg.includes("PageUnresponsiveError") || msg.includes("EGO_PAGE_UNRESPONSIVE")) {
+      await page.screenshot({ path: OUTPUT_PATH });
+    } else {
+      throw err;
+    }
+  }
+} finally {
+  if (task) {
+    await task.finish({ keep: [] }).catch(() => {});
+  }
+}
+`, previewURL, outPath)
+
+	capCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(capCtx, "ego-browser", "nodejs")
+	cmd.Stdin = strings.NewReader(script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		detail := strings.TrimSpace(string(out))
+		if detail != "" {
+			return nil, fmt.Errorf("%w: %s", err, detail)
+		}
+		return nil, err
+	}
+	data, err := os.ReadFile(outPath)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, errors.New("empty PNG output")
+	}
+	return data, nil
+}
+
+func renderFallbackSVG(workItemID, url, sha, pageTitle, heading string, statusCode int) ([]byte, string) {
 	shortSHA := sha
 	if len(shortSHA) > 10 {
 		shortSHA = shortSHA[:10]

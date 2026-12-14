@@ -132,8 +132,12 @@ export function ReviewPanel({ item, busy, onApproveReview, onRequestChanges, onF
                 </button>
                 <div className="artifact-meta">
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                    <span className={`pill ${art.kind === "runtime_preview" ? "ok" : "active"}`}>
-                      {art.kind === "runtime_preview" ? "运行预览图" : "功能截图"}
+                    <span className={`pill ${art.degraded ? "warn" : art.kind === "runtime_preview" ? "ok" : "active"}`}>
+                      {art.degraded
+                        ? "降级摘要"
+                        : art.kind === "runtime_preview"
+                          ? "真实运行截图"
+                          : "功能截图"}
                     </span>
                     <a
                       href={art.url}
@@ -146,6 +150,11 @@ export function ReviewPanel({ item, busy, onApproveReview, onRequestChanges, onF
                     </a>
                   </div>
                   <div className="artifact-title">{art.title}</div>
+                  {art.note && (
+                    <div className="degraded-note" data-testid="artifact-degraded-note">
+                      {art.note}
+                    </div>
+                  )}
                   {art.sourcePath && (
                     <div className="muted" style={{ fontSize: 11 }}>
                       来源：<code>{art.sourcePath}</code>
@@ -212,6 +221,11 @@ export function ReviewPanel({ item, busy, onApproveReview, onRequestChanges, onF
               打开临时预览 ({item.previewUrl})
             </a>
           </div>
+          {item.previewCaptureWarning && (
+            <div className="degraded-note" style={{ marginTop: 10 }} data-testid="preview-capture-warning">
+              {item.previewCaptureWarning}
+            </div>
+          )}
           {item.previewScreenshotUrl && (
             <img
               src={item.previewScreenshotUrl}

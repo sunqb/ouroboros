@@ -1,6 +1,7 @@
 import { isTerminalPhase, type Phase, type WorkItem, type WorkItemType } from "../api/contract";
 
 const PRIMARY_STEPS: Phase[] = [
+  "Queued",
   "SpecPending",
   "Coding",
   "Verifying",
@@ -14,6 +15,7 @@ interface Props {
   childItems?: WorkItem[];
   busy: boolean;
   onCancel: () => void;
+  onPrioritize?: () => void;
   onRerun: () => void;
   onFollowUp: (initialType?: WorkItemType) => void;
   onDelete: () => void;
@@ -24,6 +26,8 @@ export function phaseBadgeClass(phase: Phase): string {
   switch (phase) {
     case "Done":
       return "pill ok";
+    case "Queued":
+      return "pill queued";
     case "Blocked":
     case "Failed":
     case "Canceled":
@@ -41,6 +45,7 @@ export function PhaseStepper({
   childItems = [],
   busy,
   onCancel,
+  onPrioritize,
   onRerun,
   onFollowUp,
   onDelete,
@@ -130,6 +135,50 @@ export function PhaseStepper({
 
       <p style={{ margin: "0 0 10px", fontSize: 14 }}>{item.description}</p>
 
+      {item.phase === "Queued" && (
+        <div className="queued-banner" data-testid="queued-panel">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <div>
+              <strong>
+                分区串行队列等待中 · 第 #{item.queuePosition || 1} 位
+              </strong>
+              <span className="pill queued" style={{ marginLeft: 8 }}>
+                {(item.queuePriority ?? 0) >= 100
+                  ? "置顶插队"
+                  : itemType === "bugfix"
+                    ? "Bug 优先"
+                    : "普通 FIFO"}
+              </span>
+              <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                分区桶：<code>{item.repoUrl}</code> @ <code>{item.targetBranch}</code>（前序任务终结或释放并发槽位后将自动出队执行）
+              </div>
+            </div>
+            <div className="actions-row" style={{ marginTop: 0 }}>
+              {onPrioritize && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  data-testid="btn-prioritize-item"
+                  disabled={busy}
+                  onClick={onPrioritize}
+                >
+                  置顶插队
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-warn"
+                data-testid="btn-cancel-queued-item"
+                disabled={busy}
+                onClick={onCancel}
+              >
+                取消排队
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="stepper">
         {PRIMARY_STEPS.map((step, idx) => {
           const isCurrent = item.phase === step;
@@ -150,9 +199,9 @@ export function PhaseStepper({
 
       <div className="kv-grid">
         <div className="kv-box">
-          <div className="kv-label">模式 / Agent / 来源</div>
+          <div className="kv-label">模式 / Agent / 沙箱</div>
           <div className="kv-val">
-            {item.mode} / {item.agentAdapter ?? "-"} / {item.source.kind}
+            {item.mode} / {item.agentAdapter ?? "-"} / {item.sandboxDriver ?? "local"}
           </div>
         </div>
         <div className="kv-box">

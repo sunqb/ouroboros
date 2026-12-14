@@ -22,7 +22,7 @@ import (
 
 func waitForPhase(t *testing.T, orch *Orchestrator, id string, targets ...domain.Phase) domain.WorkItem {
 	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(35 * time.Second)
 	for {
 		item, err := orch.GetWorkItem(id)
 		if err != nil {
@@ -34,7 +34,7 @@ func waitForPhase(t *testing.T, orch *Orchestrator, id string, targets ...domain
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for phases %v; current=%s blockedReason=%s", targets, item.Phase, item.BlockedReason)
+			t.Fatalf("timed out waiting for phases %v; current=%s blockedReason=%s steps=%+v", targets, item.Phase, item.BlockedReason, item.Steps)
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
@@ -419,11 +419,17 @@ func TestOrchestratorRejectsNoOpAgentAndSupportsRerunDeleteAndProjects(t *testin
 		t.Fatalf("expected no file changes reason, got %q", blocked.BlockedReason)
 	}
 
-	// Switch to mock, rerun -> completes Done, then DeleteWorkItem cleans workspace.
+	// Switch to mock, rerun -> queues while noopItem is Blocked; MarkFailed releases partition -> rerun completes Done.
 	_, _ = orch.UpdateAgentAdapter("mock")
 	rerun, err := orch.RerunWorkItem(context.Background(), noopItem.ID)
 	if err != nil {
 		t.Fatalf("RerunWorkItem: %v", err)
+	}
+	if rerun.Phase != domain.PhaseQueued {
+		t.Fatalf("expected rerun to wait in Queued while Blocked item holds partition, got %s", rerun.Phase)
+	}
+	if _, err := orch.MarkFailed(noopItem.ID); err != nil {
+		t.Fatalf("MarkFailed noopItem: %v", err)
 	}
 	done := waitForPhase(t, orch, rerun.ID, domain.PhaseDone)
 	if done.MergeCount != 1 {
@@ -822,5 +828,291 @@ func TestOrchestratorDoneArchivesRuntimePreviewAndWorkspaceScreenshots(t *testin
 	}
 	if _, err := os.Stat(filepath.Join(dataDir, "artifacts", done.ID)); !os.IsNotExist(err) {
 		t.Fatalf("expected artifacts directory removed on delete, err=%v", err)
+	}
+}
+
+type nonWebVerifyAdapter struct{}
+
+func (nonWebVerifyAdapter) Name() string { return "mock" }
+
+func (nonWebVerifyAdapter) GenerateSpec(_ context.Context, req agent.SpecRequest) (agent.SpecResult, error) {
+	return agent.SpecResult{Plan: "Non-web bugfix plan for " + req.Title}, nil
+}
+
+func (nonWebVerifyAdapter) ExecuteCoding(_ context.Context, req agent.CodingRequest, _ func(string)) (agent.CodingResult, error) {
+	if err := os.WriteFile(filepath.Join(req.WorkspaceDir, "fix.txt"), []byte("fixed "+req.Title+"\n"), 0o644); err != nil {
+		return agent.CodingResult{}, err
+	}
+	if err := os.WriteFile(filepath.Join(req.WorkspaceDir, "verify-status.txt"), []byte("PASS\n"), 0o644); err != nil {
+		return agent.CodingResult{}, err
+	}
+	return agent.CodingResult{Summary: "applied non-web fix", Command: "fix-cli", ExitCode: 0}, nil
+}
+
+type failingDockerSandboxStub struct{}
+
+func (failingDockerSandboxStub) Name() string { return "docker" }
+
+func (failingDockerSandboxStub) RunCommand(_ context.Context, _ sandbox.RunSpec) (sandbox.RunResult, error) {
+	return sandbox.RunResult{ExitCode: -1, Output: "Cannot connect to the Docker daemon"}, sandbox.ErrSandboxUnavailable
+}
+
+func (failingDockerSandboxStub) Cleanup(_ context.Context, _ string) error { return nil }
+
+func (failingDockerSandboxStub) ReconcileAll(_ context.Context) (int, error) { return 0, nil }
+
+func TestOrchestratorPartitionedPriorityQueueCancelPromoteAndRestart(t *testing.T) {
+	dataDir := t.TempDir()
+	bareRepo, err := gitops.EnsureBareRepoWithMain(t.TempDir())
+	if err != nil {
+		t.Fatalf("EnsureBareRepoWithMain: %v", err)
+	}
+
+	st, err := store.New(dataDir)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	orch := New(st, sandbox.NewLocalDriver(), agent.NewMockAdapter(), preview.NewManager(), dataDir)
+	cfg := config.Default()
+	cfg.MaxConcurrency = 2
+	orch.SetConfig("", cfg)
+
+	// 1. Create gated head item -> holds (bareRepo, main) partition active in SpecPending.
+	qHead, err := orch.CreateWorkItem(context.Background(), domain.CreateWorkItemRequest{
+		Title:        "Q-Head Gated",
+		Description:  "Hold partition lock",
+		RepoURL:      bareRepo,
+		TargetBranch: "main",
+		Mode:         domain.ModeGated,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkItem head: %v", err)
+	}
+	waitForPhase(t, orch, qHead.ID, domain.PhaseSpecPending)
+
+	// 2. Create queued items sharing same (bareRepo, main) partition: feature F1, bugfix B1, feature F2.
+	f1, err := orch.CreateWorkItem(context.Background(), domain.CreateWorkItemRequest{
+		Title:        "Q-Feature-1",
+		Description:  "Feature first",
+		RepoURL:      bareRepo,
+		TargetBranch: "main",
+		Mode:         domain.ModeAuto,
+		ItemType:     domain.ItemTypeFeature,
+	})
+	if err != nil || f1.Phase != domain.PhaseQueued {
+		t.Fatalf("expected f1 Queued, got item=%+v err=%v", f1, err)
+	}
+	b1, err := orch.CreateWorkItem(context.Background(), domain.CreateWorkItemRequest{
+		Title:        "Q-Bugfix-1",
+		Description:  "Bugfix auto priority",
+		RepoURL:      bareRepo,
+		TargetBranch: "main",
+		ItemType:     domain.ItemTypeBugfix,
+	})
+	if err != nil || b1.Phase != domain.PhaseQueued || b1.Mode != domain.ModeAuto {
+		t.Fatalf("expected b1 Queued+auto, got item=%+v err=%v", b1, err)
+	}
+	f2, err := orch.CreateWorkItem(context.Background(), domain.CreateWorkItemRequest{
+		Title:        "Q-Feature-2",
+		Description:  "Promote target",
+		RepoURL:      bareRepo,
+		TargetBranch: "main",
+		Mode:         domain.ModeAuto,
+		ItemType:     domain.ItemTypeFeature,
+	})
+	if err != nil || f2.Phase != domain.PhaseQueued {
+		t.Fatalf("expected f2 Queued, got item=%+v err=%v", f2, err)
+	}
+
+	// Verify queue order: B1 (#1, prio=10) ahead of F1 (#2) and F2 (#3).
+	gotB1, _ := orch.GetWorkItem(b1.ID)
+	gotF1, _ := orch.GetWorkItem(f1.ID)
+	if gotB1.QueuePosition != 1 || gotF1.QueuePosition != 2 {
+		t.Fatalf("expected B1=#1 and F1=#2, got B1=%d F1=%d", gotB1.QueuePosition, gotF1.QueuePosition)
+	}
+
+	// Promote F2 -> F2 becomes #1 ahead of B1.
+	promotedF2, err := orch.PrioritizeWorkItem(f2.ID)
+	if err != nil || promotedF2.QueuePosition != 1 {
+		t.Fatalf("expected promoted F2 at position 1, got %+v err=%v", promotedF2, err)
+	}
+
+	// Cancel B1 while still Queued -> zero workspace created and phase=Canceled.
+	canceledB1, err := orch.Cancel(b1.ID)
+	if err != nil || canceledB1.Phase != domain.PhaseCanceled {
+		t.Fatalf("expected canceled B1, got %+v err=%v", canceledB1, err)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "workspaces", b1.ID)); !os.IsNotExist(err) {
+		t.Fatalf("expected no workspace created for queued-canceled item, err=%v", err)
+	}
+
+	// Cross-repo task on a different repo must run in parallel while bareRepo partition is blocked by qHead.
+	otherRepo := filepath.Join(t.TempDir(), "other_repo")
+	if err := os.MkdirAll(otherRepo, 0o755); err != nil {
+		t.Fatalf("mkdir otherRepo: %v", err)
+	}
+	other, err := orch.CreateWorkItem(context.Background(), domain.CreateWorkItemRequest{
+		Title:        "Cross Repo Parallel",
+		Description:  "Runs in parallel with queued bareRepo items",
+		RepoURL:      otherRepo,
+		TargetBranch: "main",
+		Mode:         domain.ModeAuto,
+		AutoInitRepo: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkItem otherRepo: %v", err)
+	}
+	otherDone := waitForPhase(t, orch, other.ID, domain.PhaseDone)
+	if otherDone.MergedSHA == "" {
+		t.Fatalf("expected cross-repo task to complete while bareRepo is held, got %+v", otherDone)
+	}
+
+	// Simulate server restart while F2 and F1 are still persisted in Queued!
+	orch.Shutdown()
+	stRestart, err := store.New(dataDir)
+	if err != nil {
+		t.Fatalf("store.New on restart: %v", err)
+	}
+	orch2 := New(stRestart, sandbox.NewLocalDriver(), agent.NewMockAdapter(), preview.NewManager(), dataDir)
+	orch2.SetConfig("", cfg)
+	defer orch2.Shutdown()
+	if err := orch2.RecoverOnStartup(context.Background()); err != nil {
+		t.Fatalf("RecoverOnStartup: %v", err)
+	}
+
+	// While qHead is still SpecPending, F2 & F1 must stay Queued after restart.
+	postRestartF2, _ := orch2.GetWorkItem(f2.ID)
+	if postRestartF2.Phase != domain.PhaseQueued {
+		t.Fatalf("expected F2 to remain Queued while qHead holds partition after restart, got %s", postRestartF2.Phase)
+	}
+
+	// Release partition by canceling qHead -> promoted F2 runs before F1, both complete Done!
+	if _, err := orch2.Cancel(qHead.ID); err != nil {
+		t.Fatalf("Cancel head: %v", err)
+	}
+	doneF2 := waitForPhase(t, orch2, f2.ID, domain.PhaseDone)
+	doneF1 := waitForPhase(t, orch2, f1.ID, domain.PhaseDone)
+	if doneF2.UpdatedAt.After(doneF1.UpdatedAt) {
+		t.Fatalf("expected promoted F2 (%v) to finish before F1 (%v)", doneF2.UpdatedAt, doneF1.UpdatedAt)
+	}
+}
+
+func TestOrchestratorGlobalMaxConcurrencyAndDynamicIncrease(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := store.New(dataDir)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	orch := New(st, sandbox.NewLocalDriver(), agent.NewMockAdapter(), preview.NewManager(), dataDir)
+	defer orch.Shutdown()
+
+	cfg := config.Default()
+	cfg.MaxConcurrency = 1
+	orch.SetConfig("", cfg)
+
+	repo1 := filepath.Join(t.TempDir(), "repo_one")
+	repo2 := filepath.Join(t.TempDir(), "repo_two")
+	if err := os.MkdirAll(repo1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repo2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	w1, err := orch.CreateWorkItem(context.Background(), domain.CreateWorkItemRequest{
+		Title:        "Slot Holder",
+		Description:  "Holds global concurrency=1 in SpecPending",
+		RepoURL:      repo1,
+		TargetBranch: "main",
+		Mode:         domain.ModeGated,
+		AutoInitRepo: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkItem w1: %v", err)
+	}
+	waitForPhase(t, orch, w1.ID, domain.PhaseSpecPending)
+
+	w2, err := orch.CreateWorkItem(context.Background(), domain.CreateWorkItemRequest{
+		Title:        "Queued By Global Limit",
+		Description:  "Waits until maxConcurrency increases to 2",
+		RepoURL:      repo2,
+		TargetBranch: "main",
+		Mode:         domain.ModeAuto,
+		AutoInitRepo: true,
+	})
+	if err != nil || w2.Phase != domain.PhaseQueued {
+		t.Fatalf("expected w2 Queued due to global maxConcurrency=1, got %+v err=%v", w2, err)
+	}
+
+	nextConc := 2
+	if _, err := orch.UpdateSettings(domain.UpdateSettingsRequest{MaxConcurrency: &nextConc}); err != nil {
+		t.Fatalf("UpdateSettings maxConcurrency=2: %v", err)
+	}
+	waitForPhase(t, orch, w2.ID, domain.PhaseDone)
+}
+
+func TestOrchestratorDockerSandboxFailFastBlockedWithoutLocalFallback(t *testing.T) {
+	dataDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "docker_failfast_repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.New(dataDir)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	orch := New(st, failingDockerSandboxStub{}, agent.NewMockAdapter(), preview.NewManager(), dataDir)
+	defer orch.Shutdown()
+
+	maxRetries := 3
+	item, err := orch.CreateWorkItem(context.Background(), domain.CreateWorkItemRequest{
+		Title:        "Docker FailFast Check",
+		Description:  "Verify docker sandbox unavailable does not fallback or consume retries",
+		RepoURL:      repoDir,
+		TargetBranch: "main",
+		Mode:         domain.ModeAuto,
+		AutoInitRepo: true,
+		MaxRetries:   &maxRetries,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkItem: %v", err)
+	}
+	blocked := waitForPhase(t, orch, item.ID, domain.PhaseBlocked)
+	if blocked.Retries != 0 || !strings.Contains(blocked.BlockedReason, "Fail-Fast") {
+		t.Fatalf("expected Fail-Fast Blocked without retry fallback, got retries=%d reason=%q", blocked.Retries, blocked.BlockedReason)
+	}
+}
+
+func TestOrchestratorRootBugfixDefaultAutoAndDegradedArtifactNote(t *testing.T) {
+	dataDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "cli_bugfix_repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.New(dataDir)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	orch := New(st, sandbox.NewLocalDriver(), nonWebVerifyAdapter{}, preview.NewManager(), dataDir)
+	defer orch.Shutdown()
+
+	// Root bugfix omits mode -> defaults to ModeAuto, skips ReviewPending, completes Done with degraded runtime_preview note.
+	item, err := orch.CreateWorkItem(context.Background(), domain.CreateWorkItemRequest{
+		Title:        "CLI Nil Fix",
+		Description:  "Fix crash in CLI parser",
+		RepoURL:      repoDir,
+		TargetBranch: "main",
+		AutoInitRepo: true,
+		ItemType:     domain.ItemTypeBugfix,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkItem root bugfix: %v", err)
+	}
+	if item.Mode != domain.ModeAuto || item.ItemType != domain.ItemTypeBugfix {
+		t.Fatalf("expected root bugfix to default to auto mode, got mode=%s type=%s", item.Mode, item.ItemType)
+	}
+	done := waitForPhase(t, orch, item.ID, domain.PhaseDone)
+	if len(done.Artifacts) == 0 || !done.Artifacts[0].Degraded || done.Artifacts[0].Note == "" {
+		t.Fatalf("expected degraded artifact with explicit note for non-web repo, got %+v", done.Artifacts)
 	}
 }

@@ -2,8 +2,11 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"time"
 )
+
+var ErrSandboxUnavailable = errors.New("sandbox unavailable")
 
 type RunSpec struct {
 	WorkItemID   string

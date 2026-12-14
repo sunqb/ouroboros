@@ -29,6 +29,9 @@ func main() {
 	sandboxFlag := flag.String("sandbox", "", "Sandbox driver: local or docker")
 	agentFlag := flag.String("agent", "", "Agent adapter: claude, codex, pi, dsh, or mock")
 	dockerImageFlag := flag.String("docker-image", "", "Docker image for sandbox driver")
+	dockerMemoryFlag := flag.String("docker-memory", "", "Docker memory limit for sandbox driver")
+	dockerCPUsFlag := flag.String("docker-cpus", "", "Docker CPU limit for sandbox driver")
+	maxConcFlag := flag.Int("max-concurrency", 0, "Global queue max concurrency")
 	flag.Parse()
 
 	explicitFlags := make(map[string]bool)
@@ -68,6 +71,15 @@ func main() {
 	if explicitFlags["docker-image"] {
 		cfg.DockerImage = strings.TrimSpace(*dockerImageFlag)
 	}
+	if explicitFlags["docker-memory"] {
+		cfg.DockerMemory = strings.TrimSpace(*dockerMemoryFlag)
+	}
+	if explicitFlags["docker-cpus"] {
+		cfg.DockerCPUs = strings.TrimSpace(*dockerCPUsFlag)
+	}
+	if explicitFlags["max-concurrency"] && *maxConcFlag > 0 {
+		cfg.MaxConcurrency = *maxConcFlag
+	}
 
 	st, err := store.New(cfg.DataDir)
 	if err != nil {
@@ -77,7 +89,7 @@ func main() {
 	var sb sandbox.Driver
 	switch strings.ToLower(strings.TrimSpace(cfg.SandboxDriver)) {
 	case "docker":
-		sb = sandbox.NewDockerDriver(cfg.DockerImage)
+		sb = sandbox.NewDockerDriverWithLimits(cfg.DockerImage, cfg.DockerMemory, cfg.DockerCPUs)
 	case "local":
 		sb = sandbox.NewLocalDriver()
 	default:

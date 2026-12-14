@@ -15,11 +15,15 @@
 | 队列检索筛选与运行期热切换 Agent | 运维或用户在多任务队列定位工单与切换模型引擎 | 在左侧输入关键词搜索或切换 5 个状态筛选标签；编辑 `ouroboros.json` 重启，或顶栏切换 `Agent` 下拉框 | 搜索与状态筛选实时收敛队列列表；顶栏切换 `Agent` 即时热更新后端适配器并持久化写回 `ouroboros.json`；与启动优先级一致 | 配置与热切换单测；`ego-browser` UI 走查（切换持久化 + 搜索筛选） |
 | 步骤级追踪与工作区目录树源码预览 | 在审批或排查期间查看执行细节与工作区代码 | 切到「执行日志」展开步骤卡片并查看实时日志流；切到「代码与目录树」切换「仅看改动」并点击文件预览，或查看 Diff | 步骤卡片可展开查看真实 `$ command`、退出码、耗时与截断前完整输出；目录树标注改动文件 `M`、支持「仅看改动」过滤，点击文件在右侧只读预览源码（拦截路径穿越） | 目录树与防穿越单测；`ego-browser` UI 走查（步骤展开 + 仅看改动 + 文件预览） |
 | 工单类型区分与父子工单体系（功能迭代 / Bug 自动修复子工单） | 区分正常功能迭代与 Bug 修复，或基于已有工单开启子工单自动修复/迭代 | 建单或基于已有工单点「+ 子工单」/「+ 功能迭代子工单」/「+ Bug 自动修复子工单」→ 选择类型 `feature` 或 `bugfix`（子工单选 Bug 修复默认启用全自动 `auto`）→ 仅填本次改动或 Bug 说明提交；在队列按「全部类型 / 仅功能 / 仅 Bug」筛选，或点关联父/子工单双向跳转 | `itemType` 明确区分 `feature` 与 `bugfix` 并带类型徽标；`bugfix` 子工单默认全自动直通完成并注入根因修复 Prompt 约束；详情页支持父 ↔ 子工单双向点击跳转与关联子工单列表 | `TestOrchestratorFollowUpFromCompletedWorkItemBuildsOnMergedCode`；`ego-browser` UI 走查（类型区分 + Bug 自动修复子工单 + 父子跳转 + `07-followup-modal.png`） |
-| 完成态交付截图与功能运行图归档（Delivery Artifacts） | `gated` 或 `auto` 工单全部完成（`Done`）后查验程序运行界面与功能截图 | 打开任意 `Done` 工单的详情页或「临时预览与门禁」标签 → 查看「交付截图与功能运行图」画廊 → 点击任意缩略图放大预览或在新窗口打开 | `Done` 时自动归档「运行时界面预览快照（`runtime_preview`）」与工作区 `docs/screenshots/` 等目录产出的功能运行图（`workspace_screenshot`），且不保留运行态容器/端口；支持点击放大预览与删除工单时联动清理 | `TestOrchestratorDoneArchivesRuntimePreviewAndWorkspaceScreenshots`；`ego-browser` UI 走查（`08-done-artifacts.png`） |
+| 交付截图与真实浏览器运行图（Delivery Artifacts） | `gated` 或 `auto` 工单全部完成（`Done`）后查验程序运行界面与功能截图 | 打开任意 `Done` 工单的详情页或「临时预览与门禁」标签 → 查看「交付截图与功能运行图」画廊 → 点击任意缩略图放大预览或在新窗口打开 | `Done` 时默认使用 `ego-browser` 截取真实渲染 PNG 快照（`runtime_preview`）与工作区 `docs/screenshots/` 功能运行图（`workspace_screenshot`），不额外保留运行态容器/端口；若项目无 Web 界面或截图工具不可用/失败，不阻塞 `Done`，降级为轻量 SVG 摘要并在画廊显式展示降级标记与原因（可观测降级） | `TestPreviewEgoDefaultAndObservableDegradation`；`TestOrchestratorRootBugfixDefaultAutoAndDegradedArtifactNote`；`ego-browser` UI 走查（`08-done-artifacts.png`） |
+| 分区串行优先级队列与并发控制（Queue & Concurrency） | 多工单同时提交或服务重启恢复排队任务 | 提交同仓库/同分支或超全局并发上限（默认 `maxConcurrency=2`）的工单 → 在左侧「排队中」查看序号与优先级 → 点击「置顶插队」或「取消排队」；或重启服务观察恢复 | 工单先入 `Queued`（无沙箱/预览占用）；按 `repoUrl + targetBranch` 分区严格串行（前序未终结含 `SpecPending`/`ReviewPending`/`Blocked` 时后续保持 `Queued`）；`bugfix` 自动优先于 `feature`（同级 FIFO），支持人工「置顶插队」与「取消排队」；服务重启后原 `Queued` 工单自动恢复调度 | `specs/QueueScheduler.tla`、`specs/TaskLifecycle.tla`（`QueuedHasNoResources`）；`TestOrchestratorPartitionedPriorityQueueCancelPromoteAndRestart`；`TestOrchestratorGlobalMaxConcurrencyAndDynamicIncrease`；`ego-browser` UI 走查（`09-queue-priority-cancel.png`） |
+| 可选 Docker 容器沙箱隔离与 Fail-Fast 拦截 | 在配置、启动参数或顶栏切换 `docker` 沙箱执行项目构建/验证 | 在 `ouroboros.json`、环境变量、Settings API 或顶栏切换 `Sandbox=docker`（可配镜像/内存/CPU 上限）→ 触发门禁验证 | Agent CLI 继续复用宿主机凭据操作隔离工作区，所有项目构建/验证命令在 `--network none` 与资源受限 Docker 容器内运行；若选 `docker` 时守护进程未启动或镜像异常，立即进 `Blocked` 展示真实报错（Fail-Fast），绝不静默回退到本机 `local` | `specs/TaskLifecycle.tla`（`VerifySandboxBlocked`）；`TestDockerDriverBuildRunArgs` / `TestDockerDriverFailFastAndExitClassification`；`TestOrchestratorDockerSandboxFailFastBlockedWithoutLocalFallback`；`make verify-docker` / `scripts/verify.d/40-docker-sandbox.sh` |
+| 根 Bug 单默认自动修复（Root Bugfix Auto） | 直接在顶层新建 Bug 修复工单 | 点击「+ 新建工单」→ 将工单类型切到「Bug 修复 (`bugfix`)」→ 提交（仍可手动切回 `gated`） | 顶层新建 `bugfix` 工单默认选中 `auto` 模式并注入根因定位与最小修复 Prompt 约束，门禁全绿后直通 Merge Gate 合入 `Done` | `TestOrchestratorRootBugfixDefaultAutoAndDegradedArtifactNote`；`TestSpecAndCodingPromptBugfixInstructions`；`ego-browser` UI 走查 |
 
-## 二期扩展边界（暂未实现）
+## 三期扩展边界（暂未实现）
 
 - 需求入口将通过 `SourceAdapter` 接入飞书文档、Google Docs，复用同一 `Work Item` 模型与状态机。
+- 飞书 / 钉钉群通知与多端告警推送将在三期按配置接入。
 - 交付链路将在现有自动合并之后扩展直连发布、健康检查与一键回滚能力。
 
 ## 证据索引
@@ -34,6 +38,7 @@
 | 阻塞诊断与恢复面板（Blocked Recovery） | `artifacts/evidence/06-blocked-recovery.png` | `bash scripts/verify.sh` |
 | 基于已完成工单继续迭代弹窗 | `artifacts/evidence/07-followup-modal.png` | `bash scripts/verify.sh` |
 | 完成态交付截图与功能运行图画廊 | `artifacts/evidence/08-done-artifacts.png` | `bash scripts/verify.sh` |
+| 分区优先级队列、置顶插队与排队取消 | `artifacts/evidence/09-queue-priority-cancel.png` | `bash scripts/verify.sh` |
 
 ## 维护
 
@@ -45,4 +50,5 @@
 
 | 流程 | 模型 | 对应代码 | 检查什么 |
 | --- | --- | --- | --- |
-| 工单生命周期、审批闸门、容器/预览租约、自动重试与幂等合并 | `specs/TaskLifecycle.tla`（配置：`specs/TaskLifecycle.cfg`） | `backend/internal/workflow` | `GatedRequiresSpecApproval`、`NoMergeWithoutVerifiedApproval`、`IdempotentMerge`、`NoResourceLeakOnTerminal`、`SandboxLeaseOnlyInCoding`、`PreviewMatchesVerifiedHead`、`AutoNeverEntersReviewPending` 与无非终态死锁 |
+| 工单生命周期、审批闸门、容器/预览租约、自动重试与幂等合并 | `specs/TaskLifecycle.tla`（配置：`specs/TaskLifecycle.cfg`） | `backend/internal/workflow` | `GatedRequiresSpecApproval`、`NoMergeWithoutVerifiedApproval`、`IdempotentMerge`、`NoResourceLeakOnTerminal`、`QueuedHasNoResources`、`SandboxLeaseOnlyInCoding`、`PreviewMatchesVerifiedHead`、`AutoNeverEntersReviewPending` 与无非终态死锁 |
+| 分区串行优先级调度队列与全局并发控制 | `specs/QueueScheduler.tla`（配置：`specs/QueueScheduler.cfg`） | `backend/internal/orchestrator` | `PartitionMutualExclusion`、`GlobalConcurrencyBound`、`NonQueuedHasNoPriority`、`ActiveSlotBound` |

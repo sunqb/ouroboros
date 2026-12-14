@@ -304,3 +304,24 @@ exit 1
 		t.Fatalf("expected pi errorMessage diagnostic in error, got %v", err)
 	}
 }
+
+func TestSpecAndCodingPromptBugfixInstructions(t *testing.T) {
+	specPrompt := buildSpecPrompt(SpecRequest{
+		WorkItemID:  "wi-bug",
+		Title:       "Fix nil pointer",
+		Description: "Crash on empty list",
+		ItemType:    "bugfix",
+	})
+	if !strings.Contains(specPrompt, "root cause") || !strings.Contains(specPrompt, "regression") {
+		t.Fatalf("expected bugfix root cause instructions in spec prompt, got %s", specPrompt)
+	}
+	codingPrompt := buildCodingPrompt(CodingRequest{
+		WorkItemID:  "wi-bug",
+		Title:       "Fix nil pointer",
+		Description: "Crash on empty list",
+		ItemType:    "bugfix",
+	})
+	if !strings.Contains(codingPrompt, "Bugfix instructions") || !strings.Contains(codingPrompt, "root cause") {
+		t.Fatalf("expected bugfix instructions in coding prompt, got %s", codingPrompt)
+	}
+}

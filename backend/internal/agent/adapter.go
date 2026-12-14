@@ -54,11 +54,16 @@ func buildSpecPrompt(req SpecRequest) string {
 	if itemType == "" {
 		itemType = "feature"
 	}
+	extra := ""
+	if itemType == "bugfix" {
+		extra = "\nBugfix focus: Identify the exact reproduction path and root cause, outline the minimal safe fix, and specify automated regression checks."
+	}
 	return fmt.Sprintf(
-		"Read repository and write a concise implementation plan + acceptance criteria (do not edit files yet) for:\nType: %s\nTitle: %s\nDescription: %s",
+		"Read repository and write a concise implementation plan + acceptance criteria (do not edit files yet) for:\nType: %s\nTitle: %s\nDescription: %s%s",
 		itemType,
 		req.Title,
 		req.Description,
+		extra,
 	)
 }
 

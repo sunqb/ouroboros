@@ -91,6 +91,9 @@ cat > "$TMP_CONFIG" <<EOF
   "sandboxDriver": "local",
   "agentAdapter": "mock",
   "dockerImage": "alpine:3.20",
+  "dockerMemory": "1g",
+  "dockerCpus": "1",
+  "maxConcurrency": 2,
   "dshProfile": "headless"
 }
 EOF
@@ -152,7 +155,7 @@ const page = task.page("p1");
 await page.goto(BASE_URL);
 await page.waitForSelector('[data-testid="health-badge"]', {{ state: "visible", timeout: 10000 }});
 
-// 0. Hot-switch AgentAdapter in UI (mock -> pi -> persist check -> mock).
+// 0. Hot-switch AgentAdapter, SandboxDriver, and maxConcurrency in UI and verify persistence.
 await page.selectOption('[data-testid="agent-adapter-select"]', "pi");
 await page.waitForFunction(
   () => (document.querySelector('[data-testid="health-badge"]')?.textContent || "").includes("agent=pi"),
@@ -166,6 +169,40 @@ if (cfgAfterPi.agentAdapter !== "pi") {{
 await page.selectOption('[data-testid="agent-adapter-select"]', "mock");
 await page.waitForFunction(
   () => (document.querySelector('[data-testid="health-badge"]')?.textContent || "").includes("agent=mock"),
+  undefined,
+  {{ timeout: 8000 }}
+);
+
+await page.selectOption('[data-testid="sandbox-driver-select"]', "docker");
+await page.waitForFunction(
+  () => (document.querySelector('[data-testid="health-badge"]')?.textContent || "").includes("sandbox=docker"),
+  undefined,
+  {{ timeout: 8000 }}
+);
+const cfgAfterDocker = JSON.parse(readFileSync(CFG_PATH, "utf8"));
+if (cfgAfterDocker.sandboxDriver !== "docker") {{
+  throw new Error("expected persisted sandboxDriver=docker, got " + JSON.stringify(cfgAfterDocker));
+}}
+await page.selectOption('[data-testid="sandbox-driver-select"]', "local");
+await page.waitForFunction(
+  () => (document.querySelector('[data-testid="health-badge"]')?.textContent || "").includes("sandbox=local"),
+  undefined,
+  {{ timeout: 8000 }}
+);
+
+await page.selectOption('[data-testid="max-concurrency-select"]', "3");
+await page.waitForFunction(
+  () => document.querySelector('[data-testid="max-concurrency-select"]')?.value === "3",
+  undefined,
+  {{ timeout: 8000 }}
+);
+const cfgAfterConc = JSON.parse(readFileSync(CFG_PATH, "utf8"));
+if (cfgAfterConc.maxConcurrency !== 3) {{
+  throw new Error("expected persisted maxConcurrency=3, got " + JSON.stringify(cfgAfterConc));
+}}
+await page.selectOption('[data-testid="max-concurrency-select"]', "2");
+await page.waitForFunction(
+  () => document.querySelector('[data-testid="max-concurrency-select"]')?.value === "2",
   undefined,
   {{ timeout: 8000 }}
 );
@@ -446,6 +483,139 @@ await page.waitForSelector('[data-testid="artifact-lightbox"]', {{ state: "visib
 await safeScreenshot(page, EVIDENCE_DIR + "/08-done-artifacts.png");
 await page.click('[data-testid="btn-close-lightbox"]', {{ label: "close delivery artifact lightbox" }});
 await page.waitForSelector('[data-testid="artifact-lightbox"]', {{ state: "hidden", timeout: 5000 }});
+const realPngSrc = await page.evaluate(() => document.querySelector('[data-testid="artifact-img-0"]')?.getAttribute("src") || "");
+const artNote = await page.evaluate(() => document.querySelector('[data-testid="artifact-degraded-note"]')?.textContent || "");
+if (!realPngSrc.includes(".png")) {{
+  throw new Error("expected out-of-the-box real browser PNG screenshot, got src=" + realPngSrc + " note=" + artNote);
+}}
+
+// 7b-queue. Partitioned Priority Queue: same-repo serial, bugfix priority, promote-to-front, cancel-while-queued, auto-drain.
+await page.click('[data-testid="btn-open-create-modal"]', {{ label: "open create modal for queue holder Q1" }});
+await page.waitForSelector('[data-testid="create-work-item-modal"]', {{ state: "visible", timeout: 5000 }});
+await page.selectOption('[data-testid="select-saved-project"]', savedProjOption);
+await page.fill('[data-testid="input-title"]', "Queue Partition Lock Q1");
+await page.fill('[data-testid="input-description"]', "Hold BARE_REPO partition in SpecPending");
+await page.click('[data-testid="mode-gated"]', {{ label: "select gated for Q1" }});
+await page.click('[data-testid="submit-work-item"]', {{ label: "submit Q1" }});
+await page.waitForFunction(
+  () => (document.querySelector('[data-testid="detail-title"]')?.textContent?.trim() === "Queue Partition Lock Q1" &&
+         document.querySelector('[data-testid="detail-phase"]')?.textContent?.trim() === "SpecPending"),
+  undefined,
+  {{ timeout: 15000 }}
+);
+const q1Id = await page.evaluate(() => {{
+  const m = (document.querySelector('[data-testid="phase-stepper-panel"]')?.textContent || "").match(/ID:\\s*(wi-[^\\s·]+)/);
+  return m ? m[1] : "";
+}});
+
+// Q2: queued feature
+await page.click('[data-testid="btn-open-create-modal"]', {{ label: "open create modal for Q2" }});
+await page.waitForSelector('[data-testid="create-work-item-modal"]', {{ state: "visible", timeout: 5000 }});
+await page.selectOption('[data-testid="select-saved-project"]', savedProjOption);
+await page.fill('[data-testid="input-title"]', "Queued Feature Q2");
+await page.fill('[data-testid="input-description"]', "Second in partition behind Q4/Q3");
+await page.click('[data-testid="mode-auto"]', {{ label: "select auto for Q2" }});
+await page.click('[data-testid="submit-work-item"]', {{ label: "submit Q2" }});
+await page.waitForSelector('[data-testid="queued-panel"]', {{ state: "visible", timeout: 8000 }});
+const q2Id = await page.evaluate(() => {{
+  const m = (document.querySelector('[data-testid="phase-stepper-panel"]')?.textContent || "").match(/ID:\\s*(wi-[^\\s·]+)/);
+  return m ? m[1] : "";
+}});
+
+// Q3: root bugfix defaults to auto and automatically ranks #1 ahead of Q2
+await page.click('[data-testid="btn-open-create-modal"]', {{ label: "open create modal for Q3 root bugfix" }});
+await page.waitForSelector('[data-testid="create-work-item-modal"]', {{ state: "visible", timeout: 5000 }});
+await page.selectOption('[data-testid="select-saved-project"]', savedProjOption);
+await page.click('[data-testid="item-type-bugfix"]', {{ label: "select root bugfix type" }});
+const rootBugAuto = await page.evaluate(() => Boolean(document.querySelector('[data-testid="mode-auto"]')?.checked));
+if (!rootBugAuto) {{
+  throw new Error("expected root bugfix type to default to auto mode");
+}}
+await page.fill('[data-testid="input-title"]', "Queued Bugfix Q3");
+await page.fill('[data-testid="input-description"]', "Root bugfix queued ahead of Q2");
+await page.click('[data-testid="submit-work-item"]', {{ label: "submit Q3" }});
+await page.waitForFunction(
+  () => (document.querySelector('[data-testid="detail-title"]')?.textContent?.trim() === "Queued Bugfix Q3" &&
+         (document.querySelector('[data-testid="queued-panel"]')?.textContent || "").includes("#1")),
+  undefined,
+  {{ timeout: 8000 }}
+);
+const q3Id = await page.evaluate(() => {{
+  const m = (document.querySelector('[data-testid="phase-stepper-panel"]')?.textContent || "").match(/ID:\\s*(wi-[^\\s·]+)/);
+  return m ? m[1] : "";
+}});
+
+// Q4: feature promoted to front -> #1
+await page.click('[data-testid="btn-open-create-modal"]', {{ label: "open create modal for Q4" }});
+await page.waitForSelector('[data-testid="create-work-item-modal"]', {{ state: "visible", timeout: 5000 }});
+await page.selectOption('[data-testid="select-saved-project"]', savedProjOption);
+await page.fill('[data-testid="input-title"]', "Queued Promoted Q4");
+await page.fill('[data-testid="input-description"]', "Promoted feature target");
+await page.click('[data-testid="mode-auto"]', {{ label: "select auto for Q4" }});
+await page.click('[data-testid="submit-work-item"]', {{ label: "submit Q4" }});
+await page.waitForSelector('[data-testid="btn-prioritize-item"]', {{ state: "visible", timeout: 8000 }});
+await page.click('[data-testid="btn-prioritize-item"]', {{ label: "promote Q4 to front" }});
+await page.waitForFunction(
+  () => (document.querySelector('[data-testid="queued-panel"]')?.textContent || "").includes("#1") &&
+        (document.querySelector('[data-testid="queued-panel"]')?.textContent || "").includes("置顶插队"),
+  undefined,
+  {{ timeout: 8000 }}
+);
+const q4Id = await page.evaluate(() => {{
+  const m = (document.querySelector('[data-testid="phase-stepper-panel"]')?.textContent || "").match(/ID:\\s*(wi-[^\\s·]+)/);
+  return m ? m[1] : "";
+}});
+
+await page.click('[data-testid="filter-tab-queued"]', {{ label: "filter queued work items" }});
+await page.waitForFunction(
+  () => (document.querySelector('[data-testid="work-item-list"]')?.textContent || "").includes("Queued Promoted Q4"),
+  undefined,
+  {{ timeout: 5000 }}
+);
+await safeScreenshot(page, EVIDENCE_DIR + "/09-queue-priority-cancel.png");
+
+// Cancel Q3 while Queued
+await page.click(`[data-testid="work-item-card-${{q3Id}}"]`, {{ label: "select Q3 for cancel" }});
+await page.waitForSelector('[data-testid="btn-cancel-queued-item"]', {{ state: "visible", timeout: 5000 }});
+await page.click('[data-testid="btn-cancel-queued-item"]', {{ label: "cancel queued Q3" }});
+await page.waitForFunction(
+  () => document.querySelector('[data-testid="detail-phase"]')?.textContent?.trim() === "Canceled",
+  undefined,
+  {{ timeout: 8000 }}
+);
+
+// Release Q1 -> Q4 and Q2 auto-dequeue and finish Done!
+await page.click('[data-testid="filter-tab-all"]', {{ label: "reset filter before releasing Q1" }});
+await page.click(`[data-testid="work-item-card-${{q1Id}}"]`, {{ label: "select Q1 to cancel" }});
+await page.waitForSelector('[data-testid="btn-cancel-item"]', {{ state: "visible", timeout: 5000 }});
+await page.click('[data-testid="btn-cancel-item"]', {{ label: "cancel Q1 to drain queue" }});
+await page.click(`[data-testid="work-item-card-${{q2Id}}"]`, {{ label: "watch Q2 finish after Q4" }});
+await page.waitForFunction(
+  () => document.querySelector('[data-testid="detail-phase"]')?.textContent?.trim() === "Done",
+  undefined,
+  {{ timeout: 30000 }}
+);
+await page.waitForFunction(
+  (id) => (document.querySelector(`[data-testid="work-item-card-${{id}}"]`)?.textContent || "").includes("Done"),
+  q4Id,
+  {{ timeout: 8000 }}
+);
+
+// Select autoItemId again before section 7b child follow-up checks.
+const parentCardSelector = await page.evaluate(() => {{
+  const cards = [...document.querySelectorAll('[data-testid^="work-item-card-"]')];
+  const hit = cards.find((c) => (c.textContent || "").includes("Auto Direct Flow"));
+  return hit ? `[data-testid="${{hit.getAttribute("data-testid")}}"]` : "";
+}});
+if (!parentCardSelector) {{
+  throw new Error("missing Auto Direct Flow card before 7b");
+}}
+await page.click(parentCardSelector, {{ label: "reselect Auto Direct Flow" }});
+await page.waitForFunction(
+  () => document.querySelector('[data-testid="detail-title"]')?.textContent?.trim() === "Auto Direct Flow",
+  undefined,
+  {{ timeout: 8000 }}
+);
 
 // 7b. Child work items with type distinction (feature iteration vs auto bugfix), parent<->child navigation & type filters.
 const followUpParentId = await page.evaluate(() => {{
@@ -626,12 +796,25 @@ if ! git -C "$VERIFY_CLONE" merge-base --is-ancestor "${MERGED_SHA}" HEAD; then
   echo "merged commit ${MERGED_SHA} is not an ancestor of bare repo main HEAD" >&2
   exit 1
 fi
-if ! git -C "$VERIFY_CLONE" show "${MERGED_SHA}:index.html" | grep -q "Add SLA Verified Banner"; then
+MERGED_HTML="$(git -C "$VERIFY_CLONE" show "${MERGED_SHA}:index.html")"
+if ! grep -Fq "Add SLA Verified Banner" <<<"$MERGED_HTML"; then
   echo "merged commit ${MERGED_SHA} does not contain feedback update" >&2
   exit 1
 fi
-if ! grep -q "Token configured, continue build" "${VERIFY_CLONE}/index.html"; then
-  echo "bare repo main HEAD missing later blocked-recovery merge" >&2
+if [ -z "$(git -C "$VERIFY_CLONE" log -S "Token configured, continue build" --oneline)" ]; then
+  git -C "$VERIFY_CLONE" log --oneline -n 10 >&2
+  echo "bare repo history missing blocked-recovery merge" >&2
+  exit 1
+fi
+PREV_HTML="$(git -C "$VERIFY_CLONE" show HEAD~1:index.html)"
+if ! grep -Fq "Queued Promoted Q4" <<<"$PREV_HTML"; then
+  git -C "$VERIFY_CLONE" log --oneline -n 10 >&2
+  echo "bare repo HEAD~1 missing promoted Q4 merge before Q2" >&2
+  exit 1
+fi
+if ! grep -Fq "Queued Feature Q2" "${VERIFY_CLONE}/index.html"; then
+  git -C "$VERIFY_CLONE" log --oneline -n 10 >&2
+  echo "bare repo main HEAD missing final Q2 merge" >&2
   exit 1
 fi
 

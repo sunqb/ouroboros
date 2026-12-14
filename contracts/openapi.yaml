@@ -316,6 +316,28 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/WorkItem"
+  /work-items/{id}/prioritize:
+    post:
+      summary: Promote a Queued work item to the front of its queue
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Prioritized queued work item
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItem"
+        "409":
+          description: Work item is not in Queued phase
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /work-items/{id}/preview-screenshot:
     get:
       summary: Return current ephemeral preview screenshot evidence image
@@ -399,6 +421,7 @@ components:
       type: string
       enum:
         - Draft
+        - Queued
         - SpecPending
         - SpecApproved
         - Coding
@@ -409,6 +432,9 @@ components:
         - Done
         - Failed
         - Canceled
+    SandboxDriver:
+      type: string
+      enum: [local, docker]
     SourceKind:
       type: string
       description: Phase 1 supports web; Phase 2 will extend to feishu_doc and google_doc via SourceAdapter.
@@ -473,6 +499,14 @@ components:
         phase:
           $ref: "#/components/schemas/Phase"
         agentAdapter:
+          type: string
+        sandboxDriver:
+          $ref: "#/components/schemas/SandboxDriver"
+        queuePriority:
+          type: integer
+        queuePosition:
+          type: integer
+        previewCaptureWarning:
           type: string
         source:
           $ref: "#/components/schemas/WorkItemSource"
@@ -607,24 +641,45 @@ components:
           type: string
     SettingsResponse:
       type: object
-      required: [agentAdapter, sandboxDriver, supportedAgents]
+      required: [agentAdapter, sandboxDriver, supportedAgents, supportedSandboxDrivers, maxConcurrency]
       properties:
         agentAdapter:
           $ref: "#/components/schemas/AgentAdapter"
         sandboxDriver:
-          type: string
+          $ref: "#/components/schemas/SandboxDriver"
         configPath:
           type: string
         supportedAgents:
           type: array
           items:
             $ref: "#/components/schemas/AgentAdapter"
+        supportedSandboxDrivers:
+          type: array
+          items:
+            $ref: "#/components/schemas/SandboxDriver"
+        dockerImage:
+          type: string
+        dockerMemory:
+          type: string
+        dockerCpus:
+          type: string
+        maxConcurrency:
+          type: integer
     UpdateSettingsRequest:
       type: object
-      required: [agentAdapter]
       properties:
         agentAdapter:
           $ref: "#/components/schemas/AgentAdapter"
+        sandboxDriver:
+          $ref: "#/components/schemas/SandboxDriver"
+        dockerImage:
+          type: string
+        dockerMemory:
+          type: string
+        dockerCpus:
+          type: string
+        maxConcurrency:
+          type: integer
     FileTreeNode:
       type: object
       required: [name, path, isDir, changed]
@@ -715,6 +770,10 @@ components:
           type: string
         size:
           type: integer
+        degraded:
+          type: boolean
+        note:
+          type: string
         createdAt:
           type: string
           format: date-time

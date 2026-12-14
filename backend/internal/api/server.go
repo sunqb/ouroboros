@@ -55,6 +55,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/work-items/{id}/unblock", s.handleUnblock)
 	s.mux.HandleFunc("POST /api/v1/work-items/{id}/mark-failed", s.handleMarkFailed)
 	s.mux.HandleFunc("POST /api/v1/work-items/{id}/cancel", s.handleCancel)
+	s.mux.HandleFunc("POST /api/v1/work-items/{id}/prioritize", s.handlePrioritizeWorkItem)
 	s.mux.HandleFunc("GET /api/v1/work-items/{id}/preview-screenshot", s.handlePreviewScreenshot)
 	s.mux.HandleFunc("GET /api/v1/work-items/{id}/artifacts/{name}", s.handleGetArtifact)
 	s.mux.HandleFunc("/", s.handleStatic)
@@ -78,7 +79,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	settings, err := s.orch.UpdateAgentAdapter(req.AgentAdapter)
+	settings, err := s.orch.UpdateSettings(req)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -245,6 +246,15 @@ func (s *Server) handleMarkFailed(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 	item, err := s.orch.Cancel(r.PathValue("id"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) handlePrioritizeWorkItem(w http.ResponseWriter, r *http.Request) {
+	item, err := s.orch.PrioritizeWorkItem(r.PathValue("id"))
 	if err != nil {
 		writeDomainError(w, err)
 		return

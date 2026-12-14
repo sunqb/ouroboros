@@ -1,4 +1,4 @@
-.PHONY: build test dev verify verify-quick
+.PHONY: build test dev verify verify-quick verify-real verify-docker
 
 build:
 	cd backend && go build -o bin/ouroboros ./cmd/ouroboros
@@ -19,3 +19,6 @@ verify-quick:
 
 verify-real: build
 	bash scripts/verify-real-agent.sh
+
+verify-docker:
+	bash scripts/verify-docker.sh

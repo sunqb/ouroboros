@@ -48,7 +48,7 @@ export function CreateWorkItemModal({
   const [saveAsProject, setSaveAsProject] = useState(false);
   const [projectName, setProjectName] = useState("");
   const [mode, setMode] = useState<Mode>(() =>
-    baseItem ? (initialType === "bugfix" ? "auto" : baseItem.mode) : "gated",
+    initialType === "bugfix" ? "auto" : (baseItem ? baseItem.mode : "gated"),
   );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -59,12 +59,12 @@ export function CreateWorkItemModal({
 
   function handleItemTypeChange(nextType: WorkItemType) {
     setItemType(nextType);
+    if (nextType === "bugfix") {
+      setMode("auto");
+    } else {
+      setMode(baseItem ? baseItem.mode : "gated");
+    }
     if (baseItem) {
-      if (nextType === "bugfix") {
-        setMode("auto");
-      } else {
-        setMode(baseItem.mode);
-      }
       const baseStem = stripFollowUpSuffix(baseItem.title);
       if (!title.trim() || title.startsWith(baseStem)) {
         setTitle(defaultFollowUpTitle(baseItem.title, nextType));
@@ -343,6 +343,11 @@ export function CreateWorkItemModal({
                 <span>全自动直通合并 (auto)</span>
               </label>
             </div>
+            {itemType === "bugfix" && (
+              <div className="muted" style={{ fontSize: 12, marginTop: 4 }} data-testid="bugfix-auto-hint">
+                Bug 修复默认启用全自动模式（auto）并注入根因定位与回归验证模板，仍可手动切换为 gated。
+              </div>
+            )}
           </div>
 
           {error && (

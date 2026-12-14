@@ -23,6 +23,7 @@ styles_css = (root / "web/src/styles.css").read_text(encoding="utf-8")
 
 phases = [
     "Draft",
+    "Queued",
     "SpecPending",
     "SpecApproved",
     "Coding",
@@ -37,12 +38,14 @@ phases = [
 modes = ["gated", "auto"]
 sources = ["web"]
 adapters = ["claude", "codex", "pi", "dsh", "mock"]
+sandbox_drivers = ["local", "docker"]
 routes = [
     "/health",
     "/settings",
     "/projects",
     "/work-items",
     "/rerun",
+    "/prioritize",
     "/approve-spec",
     "/approve-review",
     "/request-changes",
@@ -95,6 +98,16 @@ for a in adapters:
         if f'"{a}"' not in text and f"`{a}`" not in text and f"[{a}" not in text and f" {a}," not in text and f" {a}]" not in text:
             errors.append(f"agent adapter {a} missing in {label}")
 
+for sb in sandbox_drivers:
+    for label, text in [
+        ("openapi.yaml", openapi),
+        ("domain/types.go", go_domain),
+        ("api/contract.ts", ts_contract),
+        ("docs/features.md", features_doc),
+    ]:
+        if sb not in text:
+            errors.append(f"sandbox driver {sb} missing in {label}")
+
 for r in routes:
     for label, text in [
         ("openapi.yaml", openapi),
@@ -134,6 +147,19 @@ for inv in invariants:
         errors.append(f"invariant {inv} missing enforcement in backend/internal/workflow/machine.go")
     if inv != "TypeOK" and inv not in features_doc:
         errors.append(f"invariant {inv} missing documentation in docs/features.md")
+
+# Check QueueScheduler.cfg invariants align with QueueScheduler.tla and docs/features.md.
+queue_tla = (root / "specs/QueueScheduler.tla").read_text(encoding="utf-8")
+queue_cfg = (root / "specs/QueueScheduler.cfg").read_text(encoding="utf-8")
+q_invariants = re.findall(r"^\s*INVARIANT\s+([A-Za-z0-9_]+)\s*$", queue_cfg, re.M)
+if not q_invariants:
+    print("contract drift: no INVARIANT entries parsed from specs/QueueScheduler.cfg", file=sys.stderr)
+    sys.exit(1)
+for inv in q_invariants:
+    if f"{inv} ==" not in queue_tla:
+        errors.append(f"queue invariant {inv} missing definition in specs/QueueScheduler.tla")
+    if inv != "TypeOK" and inv not in features_doc:
+        errors.append(f"queue invariant {inv} missing documentation in docs/features.md")
 
 # Check UnblockRequest.agentAdapter alignment across OpenAPI, Go domain, and TypeScript contract.
 for label, needle, text in [
@@ -201,6 +227,8 @@ if ".layout" in styles_css and "grid-template-columns" in styles_css:
 e2e_ego_sh = (root / "scripts/verify.d/50-e2e-ego.sh").read_text(encoding="utf-8")
 required_e2e_markers = [
     "agent-adapter-select",
+    "sandbox-driver-select",
+    "max-concurrency-select",
     "btn-open-projects",
     "btn-delete-project-",
     "create-error",
@@ -218,6 +246,10 @@ required_e2e_markers = [
     "btn-delete-item",
     "search-work-items",
     "filter-tab-",
+    "filter-tab-queued",
+    "queued-panel",
+    "btn-prioritize-item",
+    "btn-cancel-queued-item",
     "step-trace-panel",
     "toggle-only-changed",
     "file-content-preview",
@@ -248,5 +280,5 @@ if errors:
         print("contract drift:", e, file=sys.stderr)
     sys.exit(1)
 
-print("contract-sync ok: 11 phases, 2 modes, source=web, 5 adapters, 15 routes, invariants, css & e2e coverage guards aligned")
+print("contract-sync ok: 12 phases, 2 modes, 2 sandboxes, source=web, 5 adapters, 16 routes, invariants, css & e2e coverage guards aligned")
 PY

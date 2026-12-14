@@ -18,6 +18,7 @@ type Phase string
 
 const (
 	PhaseDraft         Phase = "Draft"
+	PhaseQueued        Phase = "Queued"
 	PhaseSpecPending   Phase = "SpecPending"
 	PhaseSpecApproved  Phase = "SpecApproved"
 	PhaseCoding        Phase = "Coding"
@@ -32,6 +33,7 @@ const (
 
 var AllPhases = []Phase{
 	PhaseDraft,
+	PhaseQueued,
 	PhaseSpecPending,
 	PhaseSpecApproved,
 	PhaseCoding,
@@ -42,6 +44,12 @@ var AllPhases = []Phase{
 	PhaseDone,
 	PhaseFailed,
 	PhaseCanceled,
+}
+
+var SupportedSandboxDrivers = []string{"local", "docker"}
+
+func IsValidSandboxDriver(s string) bool {
+	return s == "local" || s == "docker"
 }
 
 type SourceKind string
@@ -96,6 +104,8 @@ type WorkItemArtifact struct {
 	ContentType string    `json:"contentType"`
 	SourcePath  string    `json:"sourcePath,omitempty"`
 	Size        int64     `json:"size"`
+	Degraded    bool      `json:"degraded,omitempty"`
+	Note        string    `json:"note,omitempty"`
 	CreatedAt   time.Time `json:"createdAt"`
 }
 
@@ -116,39 +126,43 @@ type CreateProjectRequest struct {
 }
 
 type WorkItem struct {
-	ID                   string             `json:"id"`
-	Title                string             `json:"title"`
-	Description          string             `json:"description"`
-	RepoURL              string             `json:"repoUrl"`
-	TargetBranch         string             `json:"targetBranch"`
-	WorkBranch           string             `json:"workBranch"`
-	ParentWorkItemID     string             `json:"parentWorkItemId,omitempty"`
-	ItemType             ItemType           `json:"itemType"`
-	Mode                 Mode               `json:"mode"`
-	Phase                Phase              `json:"phase"`
-	AgentAdapter         string             `json:"agentAdapter,omitempty"`
-	Source               WorkItemSource     `json:"source"`
-	SpecPlan             string             `json:"specPlan,omitempty"`
-	SpecApproved         bool               `json:"specApproved"`
-	SandboxLease         bool               `json:"sandboxLease"`
-	PreviewActive        bool               `json:"previewActive"`
-	PreviewURL           string             `json:"previewUrl,omitempty"`
-	PreviewScreenshotURL string             `json:"previewScreenshotUrl,omitempty"`
-	HeadSHA              string             `json:"headSha,omitempty"`
-	VerifiedSHA          string             `json:"verifiedSha,omitempty"`
-	ReviewApprovedSHA    string             `json:"reviewApprovedSha,omitempty"`
-	MergedSHA            string             `json:"mergedSha,omitempty"`
-	MergeCount           int                `json:"mergeCount"`
-	Retries              int                `json:"retries"`
-	MaxRetries           int                `json:"maxRetries"`
-	Diff                 string             `json:"diff,omitempty"`
-	VerifyReport         string             `json:"verifyReport,omitempty"`
-	BlockedReason        string             `json:"blockedReason,omitempty"`
-	ReviewFeedback       string             `json:"reviewFeedback,omitempty"`
-	Steps                []ExecutionStep    `json:"steps,omitempty"`
-	Artifacts            []WorkItemArtifact `json:"artifacts,omitempty"`
-	CreatedAt            time.Time          `json:"createdAt"`
-	UpdatedAt            time.Time          `json:"updatedAt"`
+	ID                    string             `json:"id"`
+	Title                 string             `json:"title"`
+	Description           string             `json:"description"`
+	RepoURL               string             `json:"repoUrl"`
+	TargetBranch          string             `json:"targetBranch"`
+	WorkBranch            string             `json:"workBranch"`
+	ParentWorkItemID      string             `json:"parentWorkItemId,omitempty"`
+	ItemType              ItemType           `json:"itemType"`
+	Mode                  Mode               `json:"mode"`
+	Phase                 Phase              `json:"phase"`
+	AgentAdapter          string             `json:"agentAdapter,omitempty"`
+	SandboxDriver         string             `json:"sandboxDriver,omitempty"`
+	QueuePriority         int                `json:"queuePriority,omitempty"`
+	QueuePosition         int                `json:"queuePosition,omitempty"`
+	PreviewCaptureWarning string             `json:"previewCaptureWarning,omitempty"`
+	Source                WorkItemSource     `json:"source"`
+	SpecPlan              string             `json:"specPlan,omitempty"`
+	SpecApproved          bool               `json:"specApproved"`
+	SandboxLease          bool               `json:"sandboxLease"`
+	PreviewActive         bool               `json:"previewActive"`
+	PreviewURL            string             `json:"previewUrl,omitempty"`
+	PreviewScreenshotURL  string             `json:"previewScreenshotUrl,omitempty"`
+	HeadSHA               string             `json:"headSha,omitempty"`
+	VerifiedSHA           string             `json:"verifiedSha,omitempty"`
+	ReviewApprovedSHA     string             `json:"reviewApprovedSha,omitempty"`
+	MergedSHA             string             `json:"mergedSha,omitempty"`
+	MergeCount            int                `json:"mergeCount"`
+	Retries               int                `json:"retries"`
+	MaxRetries            int                `json:"maxRetries"`
+	Diff                  string             `json:"diff,omitempty"`
+	VerifyReport          string             `json:"verifyReport,omitempty"`
+	BlockedReason         string             `json:"blockedReason,omitempty"`
+	ReviewFeedback        string             `json:"reviewFeedback,omitempty"`
+	Steps                 []ExecutionStep    `json:"steps,omitempty"`
+	Artifacts             []WorkItemArtifact `json:"artifacts,omitempty"`
+	CreatedAt             time.Time          `json:"createdAt"`
+	UpdatedAt             time.Time          `json:"updatedAt"`
 }
 
 type WorkItemEvent struct {
@@ -197,14 +211,24 @@ type ErrorResponse struct {
 }
 
 type SettingsResponse struct {
-	AgentAdapter    string   `json:"agentAdapter"`
-	SandboxDriver   string   `json:"sandboxDriver"`
-	ConfigPath      string   `json:"configPath,omitempty"`
-	SupportedAgents []string `json:"supportedAgents"`
+	AgentAdapter            string   `json:"agentAdapter"`
+	SandboxDriver           string   `json:"sandboxDriver"`
+	ConfigPath              string   `json:"configPath,omitempty"`
+	SupportedAgents         []string `json:"supportedAgents"`
+	SupportedSandboxDrivers []string `json:"supportedSandboxDrivers"`
+	DockerImage             string   `json:"dockerImage,omitempty"`
+	DockerMemory            string   `json:"dockerMemory,omitempty"`
+	DockerCPUs              string   `json:"dockerCpus,omitempty"`
+	MaxConcurrency          int      `json:"maxConcurrency"`
 }
 
 type UpdateSettingsRequest struct {
-	AgentAdapter string `json:"agentAdapter"`
+	AgentAdapter   string `json:"agentAdapter,omitempty"`
+	SandboxDriver  string `json:"sandboxDriver,omitempty"`
+	DockerImage    string `json:"dockerImage,omitempty"`
+	DockerMemory   string `json:"dockerMemory,omitempty"`
+	DockerCPUs     string `json:"dockerCpus,omitempty"`
+	MaxConcurrency *int   `json:"maxConcurrency,omitempty"`
 }
 
 type FileTreeNode struct {
@@ -285,6 +309,9 @@ func NormalizeAndValidateCreateRequest(req CreateWorkItemRequest) (CreateWorkIte
 	}
 	if req.TargetBranch == "" {
 		req.TargetBranch = "main"
+	}
+	if req.Mode == "" && req.ItemType == ItemTypeBugfix {
+		req.Mode = ModeAuto
 	}
 	if !IsValidMode(req.Mode) {
 		return req, fmt.Errorf("%w: mode must be gated or auto", ErrValidation)

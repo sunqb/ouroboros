@@ -5,5 +5,8 @@
   "sandboxDriver": "local",
   "agentAdapter": "dsh",
   "dockerImage": "alpine:3.20",
+  "dockerMemory": "1g",
+  "dockerCpus": "1",
+  "maxConcurrency": 2,
   "dshProfile": "headless"
 }

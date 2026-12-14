@@ -7,9 +7,15 @@ Ouroboros 是一个 **Web 驱动的自治研发控制面（Autonomous Coding Con
 - **双执行模式**：
   - `gated`（先审方案 + 预览审批）：生成修改计划停在 `SpecPending` 待人工批准，编码门禁通过后拉起独立临时预览环境与截图，支持填写意见「打回重做」或确认后经 Merge Gate 合并。
   - `auto`（全自动直通）：跳过人工方案审批与人工预览确认，确定性门禁全绿后直接由 Merge Gate 合并到目标分支并进入 `Done`（不会停在 `ReviewPending`）。
-- **工单类型与父子迭代体系**：
-  - 区分 `feature`（功能迭代）与 `bugfix`（Bug 修复），后者在编码提示中自动注入根因定位与回归验证约束。
-  - 支持基于已有工单开启子工单（`Done` 状态提供一键「+ 功能迭代子工单」与「+ Bug 自动修复子工单」，Bug 子工单默认选中 `auto` 全自动直通），支持父 ↔ 子工单双向点击跳转与队列按状态、类型、关键词筛选。
+- **分区串行优先级队列与并发控制**：
+  - 所有工单统一先入 `Queued`（不提前占用沙箱/预览资源），按 `repoUrl + targetBranch` 分区严格串行（前序未终结时同分区后续保持排队），跨仓库/分支受全局 `maxConcurrency`（默认 `2`）并行调度。
+  - `bugfix` 自动优先于 `feature`（同级 FIFO），支持前端/API「置顶插队（`/prioritize`）」与「取消排队」，服务重启后自动恢复 `Queued` 队列。
+- **可选 Docker 容器沙箱隔离（Fail-Fast）**：
+  - 支持在配置、启动参数、Settings API 或顶栏即时切换 `sandboxDriver=local|docker`（可配 `dockerImage` / `dockerMemory` / `dockerCpus`）。
+  - Agent CLI 继续复用宿主机凭据操作隔离工作区，所有项目构建/验证命令在 `--network none` 与资源受限 Docker 容器内运行；Docker 守护进程或镜像异常时立即进 `Blocked`（Fail-Fast，绝不静默降级到 `local`）。
+- **工单类型与根 Bug 单默认自动修复**：
+  - 区分 `feature`（功能迭代）与 `bugfix`（Bug 修复）；无论是顶层新建还是基于已有工单开启子工单，选择 `bugfix` 均默认选中 `auto` 模式（仍可手动切回 `gated`）并自动注入根因定位与回归验证 Prompt 约束。
+  - `Done` 状态提供一键「+ 功能迭代子工单」与「+ Bug 自动修复子工单」，支持父 ↔ 子工单双向点击跳转与队列按状态（含「排队中」）、类型、关键词筛选。
 - **多 Agent 适配器与运行期热切换**：
   - 内置 `claude`（Claude Code）、`codex`、`pi`、`dsh` 四种真实编码 CLI 及离线测试用 `mock`。
   - 支持在 Web 顶栏与阻塞恢复面板即时热切换活动 Agent，并自动持久化写回 `ouroboros.json`。`dsh` 在 `headless` 模式下会自动检测并复用本机 `$DSH_HOME/.credentials.yaml`（或 `~/.dsh/.credentials.yaml`）。
@@ -19,9 +25,9 @@ Ouroboros 是一个 **Web 驱动的自治研发控制面（Autonomous Coding Con
   - Merge Gate 严格核验已验证的 `verifiedSha` 并保证 `mergeCount == 1` 幂等，合并完成后强制回收沙箱与临时预览。
 - **全过程可观测与交付证据归档**：
   - 实时 SSE 事件流与日志流、步骤级执行追踪（`StepTracePanel`，可展开查看真实命令、退出码、耗时与输出）、工作区目录树（支持「仅看改动」与只读源码预览）与代码 Diff。
-  - 工单 `Done` 后自动归档「运行时界面预览快照（`runtime_preview`）」与工作区 `docs/screenshots/` / `screenshots/` / `artifacts/` 产出的功能运行图（`workspace_screenshot`），支持画廊缩略图与 Lightbox 大图预览。
+  - 工单 `Done` 后默认通过 `ego-browser` 自动抓取「运行时真实浏览器截图（`runtime_preview.png`）」与工作区 `docs/screenshots/` / `screenshots/` / `artifacts/` 产出的功能运行图（`workspace_screenshot`），支持画廊缩略图与 Lightbox 大图预览；若项目无 Web 界面或截图失败，走**可观测降级**生成轻量 SVG 摘要并显式标注降级原因。
 - **形式化验证与 Contract-First 工程约束**：
-  - 使用 `specs/TaskLifecycle.tla` 对核心生命周期、资源租约与幂等合并建立形式化模型，并由 TLC 校验 8 条安全不变量。
+  - 使用 `specs/TaskLifecycle.tla` 与 `specs/QueueScheduler.tla` 对生命周期、资源租约、分区串行队列与并发上限建立形式化模型，并由 TLC 校验全部安全不变量。
   - 以 `contracts/openapi.yaml` 作为前后端共享契约单一事实源，配套 `docs/features.md`（功能地图）与 `docs/corrections.md`（纠正→检查对照表）。
 
 ## 技术栈
@@ -55,13 +61,7 @@ make build
 make dev
 ```
 
-启动后在浏览器访问 `http://127.0.0.1:8080`。
-
-如需让完成态的 `runtime_preview` 自动抓取真实渲染网页 PNG 截图（通过 `ego-browser`），可携带环境变量启动：
-
-```bash
-OUROBOROS_PREVIEW_SCREENSHOT_CMD="bash scripts/capture-preview-ego.sh" make dev
-```
+启动后在浏览器访问 `http://127.0.0.1:8080`。控制面在 `ego-browser` 可用时会自动抓取完成态真实网页 PNG 截图；若仅需无头 SVG 摘要可设 `OUROBOROS_PREVIEW_SCREENSHOT_CMD=off`。
 
 ## 配置说明
 
@@ -77,6 +77,9 @@ OUROBOROS_PREVIEW_SCREENSHOT_CMD="bash scripts/capture-preview-ego.sh" make dev
   "sandboxDriver": "local",
   "agentAdapter": "dsh",
   "dockerImage": "alpine:3.20",
+  "dockerMemory": "1g",
+  "dockerCpus": "1",
+  "maxConcurrency": 2,
   "dshProfile": "headless"
 }
 ```
@@ -90,10 +93,11 @@ OUROBOROS_PREVIEW_SCREENSHOT_CMD="bash scripts/capture-preview-ego.sh" make dev
 | 运行数据目录 | `OUROBOROS_DATA_DIR` | `-data-dir` | 保存 `state.json`、`workspaces/`、`artifacts/` |
 | 前端静态目录 | `OUROBOROS_WEB_DIR` | `-web-dir` | 构建产物目录（默认 `web/dist`） |
 | 沙箱驱动 | `OUROBOROS_SANDBOX_DRIVER` | `-sandbox` | `local` 或 `docker` |
+| 全局并发上限 | `OUROBOROS_MAX_CONCURRENCY` | `-max-concurrency` | 队列调度最大活跃任务数（默认 `2`，范围 `1..16`） |
 | Agent 适配器 | `OUROBOROS_AGENT_ADAPTER` | `-agent` | `claude`、`codex`、`pi`、`dsh` 或 `mock` |
-| Docker 镜像 | `OUROBOROS_DOCKER_IMAGE` | `-docker-image` | `docker` 驱动镜像，默认 `alpine:3.20` |
+| Docker 镜像/资源 | `OUROBOROS_DOCKER_IMAGE` / `OUROBOROS_DOCKER_MEMORY` / `OUROBOROS_DOCKER_CPUS` | `-docker-image` / `-docker-memory` / `-docker-cpus` | `docker` 驱动镜像与内存/CPU 上限 |
 | 模型 / Profile | `OUROBOROS_CLAUDE_MODEL` / `OUROBOROS_CODEX_MODEL` / `OUROBOROS_PI_MODEL` / `OUROBOROS_DSH_PROFILE` | — | 指定各 Agent 模型或 DSH profile |
-| 网页截屏命令 | `OUROBOROS_PREVIEW_SCREENSHOT_CMD` | — | 接收 `PREVIEW_URL` 与 `OUTPUT_PATH` 输出 PNG 截图 |
+| 网页截屏命令 | `OUROBOROS_PREVIEW_SCREENSHOT_CMD` | — | 默认自动使用 `ego-browser`；设为 `off` 关闭，或自定义脚本接收 `PREVIEW_URL` 与 `OUTPUT_PATH` |
 
 ## 目录结构
 
@@ -106,7 +110,9 @@ OUROBOROS_PREVIEW_SCREENSHOT_CMD="bash scripts/capture-preview-ego.sh" make dev
 │   └── openapi.yaml          # OpenAPI 3.1 共享接口与数据契约
 ├── specs/
 │   ├── TaskLifecycle.tla     # 核心状态机与安全不变量 TLA+ 模型
-│   └── TaskLifecycle.cfg     # TLC 模型检验配置
+│   ├── TaskLifecycle.cfg     # Lifecycle TLC 模型检验配置
+│   ├── QueueScheduler.tla    # 分区串行优先级调度队列 TLA+ 模型
+│   └── QueueScheduler.cfg    # QueueScheduler TLC 模型检验配置
 ├── backend/                  # Go 1.24 零第三方依赖控制面后端
 │   ├── cmd/ouroboros/        # 控制面入口
 │   └── internal/             # domain / workflow / store / gitops / sandbox / agent / preview / orchestrator / api
@@ -130,12 +136,16 @@ make test
 # 运行完整自动化验收（ShellCheck、TLC 模型校验、契约对齐、CLI flag 校验、Go/TS 编译测试、ego-browser 全功能走查）
 bash scripts/verify.sh
 
+# 使用真实 Docker 容器运行沙箱冒烟测试（需本机 Docker 守护进程已启动）
+make verify-docker
+
 # 使用真实编码 Agent（默认 pi，可指定 dsh）端到端跑通建仓、编码、门禁与合并闭环
 make verify-real
 OUROBOROS_REAL_AGENT=dsh bash scripts/verify-real-agent.sh
 ```
 
-## 规划中（二期扩展边界）
+## 规划中（三期扩展边界）
 
 - 需求入口将通过 `SourceAdapter` 接入飞书文档、Google Docs，复用同一 `Work Item` 模型与状态机。
+- 飞书 / 钉钉群通知与多端结果提醒。
 - 在现有 Merge Gate 自动合并之后扩展发布流水线、健康检查与一键回滚能力。

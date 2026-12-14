@@ -5,31 +5,38 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
 type Config struct {
-	Addr          string `json:"addr"`
-	DataDir       string `json:"dataDir"`
-	WebDir        string `json:"webDir"`
-	SandboxDriver string `json:"sandboxDriver"`
-	AgentAdapter  string `json:"agentAdapter"`
-	DockerImage   string `json:"dockerImage"`
-	ClaudeModel   string `json:"claudeModel,omitempty"`
-	CodexModel    string `json:"codexModel,omitempty"`
-	PiModel       string `json:"piModel,omitempty"`
-	DSHProfile    string `json:"dshProfile,omitempty"`
+	Addr           string `json:"addr"`
+	DataDir        string `json:"dataDir"`
+	WebDir         string `json:"webDir"`
+	SandboxDriver  string `json:"sandboxDriver"`
+	AgentAdapter   string `json:"agentAdapter"`
+	DockerImage    string `json:"dockerImage"`
+	DockerMemory   string `json:"dockerMemory,omitempty"`
+	DockerCPUs     string `json:"dockerCpus,omitempty"`
+	MaxConcurrency int    `json:"maxConcurrency,omitempty"`
+	ClaudeModel    string `json:"claudeModel,omitempty"`
+	CodexModel     string `json:"codexModel,omitempty"`
+	PiModel        string `json:"piModel,omitempty"`
+	DSHProfile     string `json:"dshProfile,omitempty"`
 }
 
 func Default() Config {
 	return Config{
-		Addr:          "127.0.0.1:8080",
-		DataDir:       ".ouroboros-data",
-		WebDir:        "web/dist",
-		SandboxDriver: "local",
-		AgentAdapter:  "mock",
-		DockerImage:   "alpine:3.20",
-		DSHProfile:    "headless",
+		Addr:           "127.0.0.1:8080",
+		DataDir:        ".ouroboros-data",
+		WebDir:         "web/dist",
+		SandboxDriver:  "local",
+		AgentAdapter:   "mock",
+		DockerImage:    "alpine:3.20",
+		DockerMemory:   "1g",
+		DockerCPUs:     "1",
+		MaxConcurrency: 2,
+		DSHProfile:     "headless",
 	}
 }
 
@@ -85,6 +92,17 @@ func fillDefaults(cfg *Config) {
 	if strings.TrimSpace(cfg.DockerImage) == "" {
 		cfg.DockerImage = def.DockerImage
 	}
+	if strings.TrimSpace(cfg.DockerMemory) == "" {
+		cfg.DockerMemory = def.DockerMemory
+	}
+	if strings.TrimSpace(cfg.DockerCPUs) == "" {
+		cfg.DockerCPUs = def.DockerCPUs
+	}
+	if cfg.MaxConcurrency <= 0 {
+		cfg.MaxConcurrency = def.MaxConcurrency
+	} else if cfg.MaxConcurrency > 16 {
+		cfg.MaxConcurrency = 16
+	}
 	if strings.TrimSpace(cfg.DSHProfile) == "" {
 		cfg.DSHProfile = def.DSHProfile
 	}
@@ -97,6 +115,16 @@ func ApplyEnv(cfg *Config) {
 	applyEnvStr(&cfg.SandboxDriver, "OUROBOROS_SANDBOX_DRIVER")
 	applyEnvStr(&cfg.AgentAdapter, "OUROBOROS_AGENT_ADAPTER")
 	applyEnvStr(&cfg.DockerImage, "OUROBOROS_DOCKER_IMAGE")
+	applyEnvStr(&cfg.DockerMemory, "OUROBOROS_DOCKER_MEMORY")
+	applyEnvStr(&cfg.DockerCPUs, "OUROBOROS_DOCKER_CPUS")
+	if v := strings.TrimSpace(os.Getenv("OUROBOROS_MAX_CONCURRENCY")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			if n > 16 {
+				n = 16
+			}
+			cfg.MaxConcurrency = n
+		}
+	}
 	applyEnvStr(&cfg.ClaudeModel, "OUROBOROS_CLAUDE_MODEL")
 	applyEnvStr(&cfg.CodexModel, "OUROBOROS_CODEX_MODEL")
 	applyEnvStr(&cfg.PiModel, "OUROBOROS_PI_MODEL")

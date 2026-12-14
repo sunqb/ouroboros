@@ -171,4 +171,52 @@ func TestAPICreateValidationHealthAndSSE(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("DELETE /projects failed: %d body=%s", rec.Code, rec.Body.String())
 	}
+
+	// Settings hot-switch sandboxDriver + maxConcurrency
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/settings", bytes.NewBufferString(`{"sandboxDriver":"docker","maxConcurrency":3}`))
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"docker"`) || !strings.Contains(rec.Body.String(), `"maxConcurrency":3`) {
+		t.Fatalf("PUT /settings sandbox/concurrency failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/settings", bytes.NewBufferString(`{"sandboxDriver":"local","maxConcurrency":1}`))
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reset settings failed: %d", rec.Code)
+	}
+
+	// Prioritize queued work item via POST /work-items/{id}/prioritize & root bugfix auto default
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/work-items", bytes.NewBufferString(`{"title":"Hold Slot","description":"Hold slot","repoUrl":"`+bareRepo+`","mode":"gated"}`))
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create slot holder failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/work-items", bytes.NewBufferString(`{"title":"Queued Feature","description":"Wait in queue","repoUrl":"`+bareRepo+`","mode":"auto"}`))
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create queued feature failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+	var queuedFeat domain.WorkItem
+	_ = json.Unmarshal(rec.Body.Bytes(), &queuedFeat)
+	if queuedFeat.Phase != domain.PhaseQueued {
+		t.Fatalf("expected Queued phase, got %s", queuedFeat.Phase)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/work-items/"+queuedFeat.ID+"/prioritize", nil)
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"queuePosition":1`) {
+		t.Fatalf("POST /prioritize failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/work-items", bytes.NewBufferString(`{"title":"Root Bugfix","description":"Root bug","repoUrl":"`+bareRepo+`","itemType":"bugfix"}`))
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"mode":"auto"`) {
+		t.Fatalf("expected root bugfix default auto mode: code=%d body=%s", rec.Code, rec.Body.String())
+	}
 }

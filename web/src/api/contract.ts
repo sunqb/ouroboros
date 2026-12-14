@@ -3,6 +3,7 @@ export type Mode = (typeof MODES)[number];
 
 export const PHASES = [
   "Draft",
+  "Queued",
   "SpecPending",
   "SpecApproved",
   "Coding",
@@ -15,6 +16,9 @@ export const PHASES = [
   "Canceled",
 ] as const;
 export type Phase = (typeof PHASES)[number];
+
+export const SANDBOX_DRIVERS = ["local", "docker"] as const;
+export type SandboxDriver = (typeof SANDBOX_DRIVERS)[number];
 
 export const SOURCE_KINDS = ["web"] as const;
 export type SourceKind = (typeof SOURCE_KINDS)[number];
@@ -55,6 +59,8 @@ export interface WorkItemArtifact {
   contentType: string;
   sourcePath?: string;
   size: number;
+  degraded?: boolean;
+  note?: string;
   createdAt: string;
 }
 
@@ -86,6 +92,10 @@ export interface WorkItem {
   mode: Mode;
   phase: Phase;
   agentAdapter?: string;
+  sandboxDriver?: SandboxDriver;
+  queuePriority?: number;
+  queuePosition?: number;
+  previewCaptureWarning?: string;
   source: WorkItemSource;
   specPlan?: string;
   specApproved: boolean;
@@ -145,9 +155,23 @@ export interface HealthResponse {
 
 export interface SettingsResponse {
   agentAdapter: AgentAdapter;
-  sandboxDriver: string;
+  sandboxDriver: SandboxDriver;
   configPath?: string;
   supportedAgents: AgentAdapter[];
+  supportedSandboxDrivers?: SandboxDriver[];
+  dockerImage?: string;
+  dockerMemory?: string;
+  dockerCpus?: string;
+  maxConcurrency: number;
+}
+
+export interface UpdateSettingsRequest {
+  agentAdapter?: AgentAdapter;
+  sandboxDriver?: SandboxDriver;
+  dockerImage?: string;
+  dockerMemory?: string;
+  dockerCpus?: string;
+  maxConcurrency?: number;
 }
 
 export interface FileTreeNode {

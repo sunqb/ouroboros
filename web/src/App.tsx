@@ -13,19 +13,22 @@ import {
   listProjects,
   listWorkItems,
   markFailed,
+  prioritizeWorkItem,
   requestChanges,
   rerunWorkItem,
   subscribeEvents,
   unblockWorkItem,
-  updateAgentAdapter,
+  updateSettings,
 } from "./api/client";
 import {
   AGENT_ADAPTERS,
+  SANDBOX_DRIVERS,
   type AgentAdapter,
   type CreateProjectRequest,
   type CreateWorkItemRequest,
   type HealthResponse,
   type ProjectRepo,
+  type SandboxDriver,
   type SettingsResponse,
   type WorkItem,
   type WorkItemEvent,
@@ -41,12 +44,14 @@ import { DiffViewer, ReviewPanel } from "./components/ReviewPanel";
 import { SpecApprovalPanel } from "./components/SpecApprovalPanel";
 import { StepTracePanel } from "./components/StepTracePanel";
 
-type QueueFilter = "all" | "active" | "approval" | "blocked" | "done";
+type QueueFilter = "all" | "queued" | "active" | "approval" | "blocked" | "done";
 type TypeFilter = "all" | WorkItemType;
 type DetailTab = "overview" | "logs" | "code" | "preview";
 
 function matchesFilter(item: WorkItem, filter: QueueFilter): boolean {
   switch (filter) {
+    case "queued":
+      return item.phase === "Queued";
     case "active":
       return item.phase === "Coding" || item.phase === "Verifying" || item.phase === "Merging";
     case "approval":
@@ -110,6 +115,12 @@ export function App() {
     void getSettings().then(setSettings).catch(() => {});
     void refreshProjects().catch(() => {});
     void refreshList().catch(() => {});
+    const listTimer = window.setInterval(() => {
+      void refreshList().catch(() => {});
+    }, 1500);
+    return () => {
+      window.clearInterval(listTimer);
+    };
   }, [refreshList, refreshProjects]);
 
   useEffect(() => {
@@ -211,12 +222,41 @@ export function App() {
     setSwitchingAgent(true);
     setActionError(null);
     try {
-      const updated = await updateAgentAdapter(nextAdapter);
+      const updated = await updateSettings({ agentAdapter: nextAdapter });
       setSettings(updated);
       const nextHealth = await getHealth();
       setHealth(nextHealth);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "切换 Agent 失败");
+    } finally {
+      setSwitchingAgent(false);
+    }
+  }
+
+  async function handleSandboxChange(nextDriver: SandboxDriver) {
+    setSwitchingAgent(true);
+    setActionError(null);
+    try {
+      const updated = await updateSettings({ sandboxDriver: nextDriver });
+      setSettings(updated);
+      const nextHealth = await getHealth();
+      setHealth(nextHealth);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "切换沙箱失败");
+    } finally {
+      setSwitchingAgent(false);
+    }
+  }
+
+  async function handleMaxConcurrencyChange(nextConc: number) {
+    setSwitchingAgent(true);
+    setActionError(null);
+    try {
+      const updated = await updateSettings({ maxConcurrency: nextConc });
+      setSettings(updated);
+      await refreshList();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "更新并发上限失败");
     } finally {
       setSwitchingAgent(false);
     }
@@ -229,6 +269,7 @@ export function App() {
       const updated = await fn();
       setSelectedItem(updated);
       setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+      void refreshList().catch(() => {});
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "操作失败");
     } finally {
@@ -324,6 +365,36 @@ export function App() {
               ))}
             </select>
           </label>
+          <label className="agent-switcher">
+            <span>沙箱</span>
+            <select
+              data-testid="sandbox-driver-select"
+              value={settings?.sandboxDriver ?? health?.sandboxDriver ?? "local"}
+              disabled={switchingAgent}
+              onChange={(e) => void handleSandboxChange(e.target.value as SandboxDriver)}
+            >
+              {(settings?.supportedSandboxDrivers ?? SANDBOX_DRIVERS).map((drv) => (
+                <option key={drv} value={drv}>
+                  {drv}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="agent-switcher">
+            <span>并发</span>
+            <select
+              data-testid="max-concurrency-select"
+              value={String(settings?.maxConcurrency ?? 2)}
+              disabled={switchingAgent}
+              onChange={(e) => void handleMaxConcurrencyChange(Number(e.target.value))}
+            >
+              {[1, 2, 3, 4, 6, 8].map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+          </label>
           <span className="pill ok" data-testid="health-badge">
             {health
               ? `控制面在线 · sandbox=${health.sandboxDriver} · agent=${health.agentAdapter}`
@@ -368,6 +439,7 @@ export function App() {
               {(
                 [
                   ["all", "全部"],
+                  ["queued", "排队中"],
                   ["active", "进行中"],
                   ["approval", "待审批"],
                   ["blocked", "异常"],
@@ -435,9 +507,16 @@ export function App() {
                         <span className={`type-pill ${itemType === "bugfix" ? "bugfix" : "feature"}`}>
                           {itemType === "bugfix" ? "Bug" : "功能"}
                         </span>
+                        {item.phase === "Queued" && (
+                          <span>
+                            队列#{item.queuePosition || 1}
+                            {(item.queuePriority ?? 0) >= 100 ? "·置顶" : ""}
+                          </span>
+                        )}
                         {item.parentWorkItemId && <span>子单</span>}
                         <span>{item.mode}</span>
                         <span>{item.agentAdapter ?? "mock"}</span>
+                        <span>{item.sandboxDriver ?? "local"}</span>
                         <span>retry:{item.retries}</span>
                         {item.mergedSha && <span>merged:{item.mergedSha.slice(0, 7)}</span>}
                       </div>
@@ -485,6 +564,7 @@ export function App() {
                 childItems={selectedChildItems}
                 busy={busy}
                 onCancel={() => void runAction(() => cancelWorkItem(selectedItem.id))}
+                onPrioritize={() => void runAction(() => prioritizeWorkItem(selectedItem.id))}
                 onRerun={() => void handleRerunSelected(selectedItem.id)}
                 onFollowUp={(nextType) => openFollowUpModal(selectedItem, nextType ?? "feature")}
                 onDelete={() => void handleDeleteSelected(selectedItem.id)}

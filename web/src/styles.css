@@ -133,6 +133,12 @@ select {
   background: rgba(56, 189, 248, 0.14);
 }
 
+.pill.queued {
+  color: #c4b5fd;
+  border-color: #6d28d9;
+  background: rgba(139, 92, 246, 0.16);
+}
+
 .btn {
   padding: 8px 14px;
   border-radius: 8px;
@@ -856,4 +862,23 @@ select {
   border-radius: 8px;
   border: 1px solid var(--border);
   background: #090e18;
+}
+
+.queued-banner {
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid #6d28d9;
+  background: rgba(139, 92, 246, 0.1);
+  font-size: 13px;
+}
+
+.degraded-note {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid #92400e;
+  background: rgba(245, 158, 11, 0.12);
+  color: #fde68a;
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }

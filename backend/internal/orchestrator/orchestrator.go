@@ -70,8 +70,8 @@ func (h *EventHub) Publish(evt domain.WorkItemEvent) {
 
 type Orchestrator struct {
 	store        *store.Store
-	sandbox      sandbox.Driver
 	agentMu      sync.RWMutex
+	sandbox      sandbox.Driver
 	agent        agent.Adapter
 	configPath   string
 	cfg          config.Config
@@ -79,6 +79,9 @@ type Orchestrator struct {
 	workspaceDir string
 	artifactsDir string
 	hub          *EventHub
+
+	schedMu      sync.Mutex
+	shuttingDown bool
 
 	mu         sync.Mutex
 	runCancels map[string]context.CancelFunc
@@ -92,6 +95,9 @@ func New(st *store.Store, sb sandbox.Driver, ag agent.Adapter, pv *preview.Manag
 	cfg := config.Default()
 	cfg.SandboxDriver = sb.Name()
 	cfg.AgentAdapter = ag.Name()
+	if cfg.MaxConcurrency <= 0 {
+		cfg.MaxConcurrency = 2
+	}
 	return &Orchestrator{
 		store:        st,
 		sandbox:      sb,
@@ -106,6 +112,9 @@ func New(st *store.Store, sb sandbox.Driver, ag agent.Adapter, pv *preview.Manag
 }
 
 func (o *Orchestrator) SetConfig(path string, cfg config.Config) {
+	if cfg.MaxConcurrency <= 0 {
+		cfg.MaxConcurrency = 2
+	}
 	o.agentMu.Lock()
 	o.configPath = path
 	o.cfg = cfg
@@ -118,58 +127,149 @@ func (o *Orchestrator) currentAgent() agent.Adapter {
 	return o.agent
 }
 
-func (o *Orchestrator) SandboxName() string { return o.sandbox.Name() }
+func (o *Orchestrator) currentSandbox() sandbox.Driver {
+	o.agentMu.RLock()
+	defer o.agentMu.RUnlock()
+	return o.sandbox
+}
+
+func (o *Orchestrator) maxConcurrency() int {
+	o.agentMu.RLock()
+	defer o.agentMu.RUnlock()
+	if o.cfg.MaxConcurrency <= 0 {
+		return 2
+	}
+	return o.cfg.MaxConcurrency
+}
+
+func (o *Orchestrator) SandboxName() string { return o.currentSandbox().Name() }
 func (o *Orchestrator) AgentName() string   { return o.currentAgent().Name() }
 
 func (o *Orchestrator) GetSettings() domain.SettingsResponse {
 	o.agentMu.RLock()
 	defer o.agentMu.RUnlock()
+	return o.buildSettingsLocked()
+}
+
+func (o *Orchestrator) buildSettingsLocked() domain.SettingsResponse {
 	supported := make([]string, len(agent.SupportedAdapters))
 	copy(supported, agent.SupportedAdapters)
+	supportedSandboxes := make([]string, len(domain.SupportedSandboxDrivers))
+	copy(supportedSandboxes, domain.SupportedSandboxDrivers)
+	maxConc := o.cfg.MaxConcurrency
+	if maxConc <= 0 {
+		maxConc = 2
+	}
 	return domain.SettingsResponse{
-		AgentAdapter:    o.agent.Name(),
-		SandboxDriver:   o.sandbox.Name(),
-		ConfigPath:      o.configPath,
-		SupportedAgents: supported,
+		AgentAdapter:            o.agent.Name(),
+		SandboxDriver:           o.sandbox.Name(),
+		ConfigPath:              o.configPath,
+		SupportedAgents:         supported,
+		SupportedSandboxDrivers: supportedSandboxes,
+		DockerImage:             o.cfg.DockerImage,
+		DockerMemory:            o.cfg.DockerMemory,
+		DockerCPUs:              o.cfg.DockerCPUs,
+		MaxConcurrency:          maxConc,
 	}
 }
 
 func (o *Orchestrator) UpdateAgentAdapter(kind string) (domain.SettingsResponse, error) {
-	o.agentMu.Lock()
-	defer o.agentMu.Unlock()
+	return o.UpdateSettings(domain.UpdateSettingsRequest{AgentAdapter: kind})
+}
 
-	nextAgent, err := agent.NewAdapterWithOptions(kind, agent.Options{
-		ClaudeModel: o.cfg.ClaudeModel,
-		CodexModel:  o.cfg.CodexModel,
-		PiModel:     o.cfg.PiModel,
-		DSHProfile:  o.cfg.DSHProfile,
-	})
-	if err != nil {
-		return domain.SettingsResponse{}, fmt.Errorf("%w: %v", domain.ErrValidation, err)
+func (o *Orchestrator) UpdateSettings(req domain.UpdateSettingsRequest) (domain.SettingsResponse, error) {
+	var shouldSchedule bool
+	o.agentMu.Lock()
+	nextCfg := o.cfg
+	nextAgent := o.agent
+	nextSandbox := o.sandbox
+	prevMaxConc := o.maxConcurrencyLocked()
+
+	if kind := strings.TrimSpace(req.AgentAdapter); kind != "" {
+		ag, err := agent.NewAdapterWithOptions(kind, agent.Options{
+			ClaudeModel: nextCfg.ClaudeModel,
+			CodexModel:  nextCfg.CodexModel,
+			PiModel:     nextCfg.PiModel,
+			DSHProfile:  nextCfg.DSHProfile,
+		})
+		if err != nil {
+			o.agentMu.Unlock()
+			return domain.SettingsResponse{}, fmt.Errorf("%w: %v", domain.ErrValidation, err)
+		}
+		nextAgent = ag
+		nextCfg.AgentAdapter = ag.Name()
 	}
 
-	nextCfg := o.cfg
-	nextCfg.AgentAdapter = nextAgent.Name()
+	rebuildSandbox := false
+	if img := strings.TrimSpace(req.DockerImage); img != "" {
+		nextCfg.DockerImage = img
+		rebuildSandbox = true
+	}
+	if mem := strings.TrimSpace(req.DockerMemory); mem != "" {
+		nextCfg.DockerMemory = mem
+		rebuildSandbox = true
+	}
+	if cpus := strings.TrimSpace(req.DockerCPUs); cpus != "" {
+		nextCfg.DockerCPUs = cpus
+		rebuildSandbox = true
+	}
+	if sbKind := strings.TrimSpace(req.SandboxDriver); sbKind != "" {
+		sbLower := strings.ToLower(sbKind)
+		if !domain.IsValidSandboxDriver(sbLower) {
+			o.agentMu.Unlock()
+			return domain.SettingsResponse{}, fmt.Errorf("%w: unsupported sandbox driver %q", domain.ErrValidation, req.SandboxDriver)
+		}
+		nextCfg.SandboxDriver = sbLower
+		rebuildSandbox = true
+	}
+	if rebuildSandbox {
+		switch strings.ToLower(strings.TrimSpace(nextCfg.SandboxDriver)) {
+		case "docker":
+			nextSandbox = sandbox.NewDockerDriverWithLimits(nextCfg.DockerImage, nextCfg.DockerMemory, nextCfg.DockerCPUs)
+		default:
+			nextSandbox = sandbox.NewLocalDriver()
+			nextCfg.SandboxDriver = "local"
+		}
+	}
+
+	if req.MaxConcurrency != nil {
+		if *req.MaxConcurrency < 1 || *req.MaxConcurrency > 16 {
+			o.agentMu.Unlock()
+			return domain.SettingsResponse{}, fmt.Errorf("%w: maxConcurrency must be between 1 and 16", domain.ErrValidation)
+		}
+		nextCfg.MaxConcurrency = *req.MaxConcurrency
+		if nextCfg.MaxConcurrency > prevMaxConc {
+			shouldSchedule = true
+		}
+	}
+
 	if o.configPath != "" {
 		if err := config.Save(o.configPath, nextCfg); err != nil {
+			o.agentMu.Unlock()
 			return domain.SettingsResponse{}, fmt.Errorf("persist config: %w", err)
 		}
 	}
 	o.agent = nextAgent
+	o.sandbox = nextSandbox
 	o.cfg = nextCfg
+	res := o.buildSettingsLocked()
+	o.agentMu.Unlock()
 
-	supported := make([]string, len(agent.SupportedAdapters))
-	copy(supported, agent.SupportedAdapters)
-	return domain.SettingsResponse{
-		AgentAdapter:    o.agent.Name(),
-		SandboxDriver:   o.sandbox.Name(),
-		ConfigPath:      o.configPath,
-		SupportedAgents: supported,
-	}, nil
+	if shouldSchedule {
+		o.schedule()
+	}
+	return res, nil
+}
+
+func (o *Orchestrator) maxConcurrencyLocked() int {
+	if o.cfg.MaxConcurrency <= 0 {
+		return 2
+	}
+	return o.cfg.MaxConcurrency
 }
 
 func (o *Orchestrator) RecoverOnStartup(ctx context.Context) error {
-	_, _ = o.sandbox.ReconcileAll(ctx)
+	_, _ = o.currentSandbox().ReconcileAll(ctx)
 	o.preview.StopAll()
 
 	items := o.store.List()
@@ -192,10 +292,15 @@ func (o *Orchestrator) RecoverOnStartup(ctx context.Context) error {
 			o.emit(updated.ID, updated.Phase, domain.EventStatus, updated.BlockedReason)
 		}
 	}
+	o.schedule()
 	return nil
 }
 
 func (o *Orchestrator) Shutdown() {
+	o.schedMu.Lock()
+	o.shuttingDown = true
+	o.schedMu.Unlock()
+
 	o.mu.Lock()
 	for id, cancel := range o.runCancels {
 		cancel()
@@ -204,15 +309,21 @@ func (o *Orchestrator) Shutdown() {
 	o.mu.Unlock()
 	o.wg.Wait()
 	o.preview.StopAll()
-	_, _ = o.sandbox.ReconcileAll(context.Background())
+	_, _ = o.currentSandbox().ReconcileAll(context.Background())
 }
 
 func (o *Orchestrator) ListWorkItems() []domain.WorkItem {
-	return o.store.List()
+	return attachQueuePositions(o.store.List())
 }
 
 func (o *Orchestrator) GetWorkItem(id string) (domain.WorkItem, error) {
-	return o.store.Get(id)
+	items := attachQueuePositions(o.store.List())
+	for _, it := range items {
+		if it.ID == id {
+			return it, nil
+		}
+	}
+	return domain.WorkItem{}, domain.ErrNotFound
 }
 
 func (o *Orchestrator) ListEvents(id string) ([]domain.WorkItemEvent, error) {
@@ -305,7 +416,7 @@ func (o *Orchestrator) CreateWorkItem(ctx context.Context, rawReq domain.CreateW
 	if err != nil {
 		return domain.WorkItem{}, err
 	}
-	started, err := workflow.Start(draft)
+	queued, err := workflow.Enqueue(draft)
 	if err != nil {
 		return domain.WorkItem{}, err
 	}
@@ -321,29 +432,56 @@ func (o *Orchestrator) CreateWorkItem(ctx context.Context, rawReq domain.CreateW
 		ItemType:         req.ItemType,
 		Mode:             req.Mode,
 		AgentAdapter:     o.currentAgent().Name(),
+		SandboxDriver:    o.currentSandbox().Name(),
+		QueuePriority:    defaultQueuePriority(req.ItemType),
 		Source:           *req.Source,
 		CreatedAt:        now,
 		UpdatedAt:        now,
 	}
-	workflow.ApplyToWorkItem(&item, started)
+	workflow.ApplyToWorkItem(&item, queued)
 
 	if err := o.store.Create(item); err != nil {
 		return domain.WorkItem{}, err
 	}
-	createMsg := fmt.Sprintf("work item created (type=%s, mode=%s, source=%s)", item.ItemType, item.Mode, item.Source.Kind)
+	createMsg := fmt.Sprintf("work item queued (type=%s, mode=%s, source=%s, prio=%d)", item.ItemType, item.Mode, item.Source.Kind, item.QueuePriority)
 	if item.ParentWorkItemID != "" {
-		createMsg = fmt.Sprintf("work item created (type=%s, mode=%s, source=%s, parent=%s)", item.ItemType, item.Mode, item.Source.Kind, item.ParentWorkItemID)
+		createMsg = fmt.Sprintf("work item queued (type=%s, mode=%s, source=%s, parent=%s, prio=%d)", item.ItemType, item.Mode, item.Source.Kind, item.ParentWorkItemID, item.QueuePriority)
 	}
 	o.emit(item.ID, item.Phase, domain.EventStatus, createMsg)
 
-	if item.Mode == domain.ModeGated {
-		o.launchWorker(item.ID, o.runGenerateSpec)
-	} else {
-		o.launchWorker(item.ID, func(runCtx context.Context, workID string) {
-			o.runCodingAndVerifyLoop(runCtx, workID, "", "")
-		})
+	o.schedule()
+	if refreshed, getErr := o.GetWorkItem(item.ID); getErr == nil {
+		return refreshed, nil
 	}
 	return item, nil
+}
+
+func (o *Orchestrator) PrioritizeWorkItem(id string) (domain.WorkItem, error) {
+	o.schedMu.Lock()
+	items := o.store.List()
+	maxPrio := 90
+	for _, it := range items {
+		if it.Phase == domain.PhaseQueued && it.QueuePriority > maxPrio {
+			maxPrio = it.QueuePriority
+		}
+	}
+	updated, err := o.store.Update(id, func(wi *domain.WorkItem) error {
+		if wi.Phase != domain.PhaseQueued {
+			return fmt.Errorf("%w: only Queued work items can be prioritized (current=%s)", domain.ErrConflict, wi.Phase)
+		}
+		wi.QueuePriority = maxPrio + 10
+		return nil
+	})
+	o.schedMu.Unlock()
+	if err != nil {
+		return domain.WorkItem{}, err
+	}
+	o.emit(updated.ID, updated.Phase, domain.EventStatus, fmt.Sprintf("prioritized to front of queue (prio=%d)", updated.QueuePriority))
+	o.schedule()
+	if refreshed, getErr := o.GetWorkItem(updated.ID); getErr == nil {
+		return refreshed, nil
+	}
+	return updated, nil
 }
 
 func (o *Orchestrator) DeleteWorkItem(id string) error {
@@ -351,11 +489,15 @@ func (o *Orchestrator) DeleteWorkItem(id string) error {
 		return err
 	}
 	o.cancelRunning(id)
-	_ = o.sandbox.Cleanup(context.Background(), id)
+	_ = o.currentSandbox().Cleanup(context.Background(), id)
 	_ = o.preview.Stop(id)
 	_ = os.RemoveAll(o.itemWorkspace(id))
 	_ = os.RemoveAll(o.itemArtifactsDir(id))
-	return o.store.Delete(id)
+	if err := o.store.Delete(id); err != nil {
+		return err
+	}
+	o.schedule()
+	return nil
 }
 
 func (o *Orchestrator) RerunWorkItem(ctx context.Context, id string) (domain.WorkItem, error) {
@@ -476,6 +618,7 @@ func (o *Orchestrator) Unblock(id string, req domain.UnblockRequest) (domain.Wor
 		}
 	}
 	activeAdapter := o.currentAgent().Name()
+	activeSandbox := o.currentSandbox().Name()
 	note := strings.TrimSpace(req.Note)
 	updated, err := o.store.Update(id, func(wi *domain.WorkItem) error {
 		next, err := workflow.HumanUnblockRetry(workflow.FromWorkItem(*wi))
@@ -484,6 +627,7 @@ func (o *Orchestrator) Unblock(id string, req domain.UnblockRequest) (domain.Wor
 		}
 		workflow.ApplyToWorkItem(wi, next)
 		wi.AgentAdapter = activeAdapter
+		wi.SandboxDriver = activeSandbox
 		wi.BlockedReason = ""
 		if note != "" {
 			wi.ReviewFeedback = note
@@ -493,7 +637,7 @@ func (o *Orchestrator) Unblock(id string, req domain.UnblockRequest) (domain.Wor
 	if err != nil {
 		return domain.WorkItem{}, err
 	}
-	o.emit(updated.ID, updated.Phase, domain.EventStatus, fmt.Sprintf("unblocked by human; resuming coding loop (adapter=%s)", updated.AgentAdapter))
+	o.emit(updated.ID, updated.Phase, domain.EventStatus, fmt.Sprintf("unblocked by human; resuming coding loop (adapter=%s, sandbox=%s)", updated.AgentAdapter, updated.SandboxDriver))
 	o.launchWorker(updated.ID, func(runCtx context.Context, workID string) {
 		o.runCodingAndVerifyLoop(runCtx, workID, "", updated.ReviewFeedback)
 	})
@@ -502,7 +646,7 @@ func (o *Orchestrator) Unblock(id string, req domain.UnblockRequest) (domain.Wor
 
 func (o *Orchestrator) MarkFailed(id string) (domain.WorkItem, error) {
 	o.cancelRunning(id)
-	_ = o.sandbox.Cleanup(context.Background(), id)
+	_ = o.currentSandbox().Cleanup(context.Background(), id)
 	_ = o.preview.Stop(id)
 
 	updated, err := o.store.Update(id, func(wi *domain.WorkItem) error {
@@ -519,20 +663,24 @@ func (o *Orchestrator) MarkFailed(id string) (domain.WorkItem, error) {
 		return domain.WorkItem{}, err
 	}
 	o.emit(updated.ID, updated.Phase, domain.EventStatus, "marked failed by human")
+	o.schedule()
 	return updated, nil
 }
 
 func (o *Orchestrator) Cancel(id string) (domain.WorkItem, error) {
 	o.cancelRunning(id)
-	_ = o.sandbox.Cleanup(context.Background(), id)
+	_ = o.currentSandbox().Cleanup(context.Background(), id)
 	_ = o.preview.Stop(id)
 
+	wasQueued := false
 	updated, err := o.store.Update(id, func(wi *domain.WorkItem) error {
+		wasQueued = wi.Phase == domain.PhaseQueued
 		next, err := workflow.Cancel(workflow.FromWorkItem(*wi))
 		if err != nil {
 			return err
 		}
 		workflow.ApplyToWorkItem(wi, next)
+		wi.QueuePriority = 0
 		wi.PreviewURL = ""
 		wi.PreviewScreenshotURL = ""
 		return nil
@@ -540,7 +688,12 @@ func (o *Orchestrator) Cancel(id string) (domain.WorkItem, error) {
 	if err != nil {
 		return domain.WorkItem{}, err
 	}
-	o.emit(updated.ID, updated.Phase, domain.EventStatus, "work item canceled; sandbox and preview destroyed")
+	if wasQueued {
+		o.emit(updated.ID, updated.Phase, domain.EventStatus, "queued work item canceled before execution")
+	} else {
+		o.emit(updated.ID, updated.Phase, domain.EventStatus, "work item canceled; sandbox and preview destroyed")
+	}
+	o.schedule()
 	return updated, nil
 }
 
@@ -583,9 +736,13 @@ func (o *Orchestrator) executeProtectedMerge(ctx context.Context, id string, mer
 	ws := o.itemWorkspace(id)
 	var liveShot []byte
 	var liveContentType string
+	var liveDegraded bool
+	var liveWarning string
 	if inst, ok := o.preview.Get(id); ok && len(inst.ScreenshotData) > 0 {
 		liveShot = append([]byte(nil), inst.ScreenshotData...)
 		liveContentType = inst.ContentType
+		liveDegraded = inst.CaptureDegraded
+		liveWarning = inst.CaptureWarning
 	}
 
 	mergedSHA, mergeErr := gitops.ProtectedMerge(ctx, mergingItem.RepoURL, ws, mergingItem.TargetBranch, mergingItem.WorkBranch, mergingItem.ReviewApprovedSHA)
@@ -610,9 +767,9 @@ func (o *Orchestrator) executeProtectedMerge(ctx context.Context, id string, mer
 	}
 
 	_ = o.preview.Stop(id)
-	_ = o.sandbox.Cleanup(ctx, id)
+	_ = o.currentSandbox().Cleanup(ctx, id)
 
-	artifacts := o.collectDeliveryArtifacts(ctx, mergingItem, ws, mergedSHA, liveShot, liveContentType)
+	artifacts, captureWarn := o.collectDeliveryArtifacts(ctx, mergingItem, ws, mergedSHA, liveShot, liveContentType, liveDegraded, liveWarning)
 
 	doneItem, err := o.store.Update(id, func(wi *domain.WorkItem) error {
 		next, err := workflow.MergeCommit(workflow.FromWorkItem(*wi))
@@ -622,6 +779,7 @@ func (o *Orchestrator) executeProtectedMerge(ctx context.Context, id string, mer
 		workflow.ApplyToWorkItem(wi, next)
 		wi.MergedSHA = mergedSHA
 		wi.Artifacts = artifacts
+		wi.PreviewCaptureWarning = captureWarn
 		wi.PreviewURL = ""
 		wi.PreviewScreenshotURL = ""
 		return nil
@@ -629,7 +787,11 @@ func (o *Orchestrator) executeProtectedMerge(ctx context.Context, id string, mer
 	if err != nil {
 		return domain.WorkItem{}, err
 	}
+	if captureWarn != "" {
+		o.emit(id, doneItem.Phase, domain.EventPreview, "delivery screenshot degraded (observable): "+captureWarn)
+	}
 	o.emit(id, doneItem.Phase, domain.EventMerge, fmt.Sprintf("merged commit %s into %s; ephemeral preview destroyed; %d delivery artifact(s) archived", doneItem.MergedSHA, doneItem.TargetBranch, len(doneItem.Artifacts)))
+	o.schedule()
 	return doneItem, nil
 }
 
@@ -689,7 +851,13 @@ func (o *Orchestrator) runCodingAndVerifyLoop(ctx context.Context, id, initialFa
 		ws := o.itemWorkspace(id)
 		attempt := item.Retries + 1
 		ag := o.currentAgent()
-		o.emit(id, domain.PhaseCoding, domain.EventLog, fmt.Sprintf("coding attempt %d (adapter=%s, retries=%d/%d)", attempt, ag.Name(), item.Retries, item.MaxRetries))
+		sb := o.currentSandbox()
+		_, _ = o.store.Update(id, func(wi *domain.WorkItem) error {
+			wi.AgentAdapter = ag.Name()
+			wi.SandboxDriver = sb.Name()
+			return nil
+		})
+		o.emit(id, domain.PhaseCoding, domain.EventLog, fmt.Sprintf("coding attempt %d (adapter=%s, sandbox=%s, retries=%d/%d)", attempt, ag.Name(), sb.Name(), item.Retries, item.MaxRetries))
 
 		codingStepID := o.startStep(id, fmt.Sprintf("Coding Attempt #%d", attempt), domain.PhaseCoding, ag.Name()+" coding")
 
@@ -761,8 +929,8 @@ func (o *Orchestrator) runCodingAndVerifyLoop(ctx context.Context, id, initialFa
 		o.emit(id, verifyingItem.Phase, domain.EventVerify, fmt.Sprintf("running deterministic verification for commit %s", headSHA))
 
 		verifyCmd := buildVerifyCommand(ws, verifyingItem.TargetBranch)
-		verifyStepID := o.startStep(id, fmt.Sprintf("Verify #%d", attempt), domain.PhaseVerifying, verifyCmd)
-		res, verifyErr := o.sandbox.RunCommand(ctx, sandbox.RunSpec{
+		verifyStepID := o.startStep(id, fmt.Sprintf("Verify #%d (%s)", attempt, sb.Name()), domain.PhaseVerifying, verifyCmd)
+		res, verifyErr := sb.RunCommand(ctx, sandbox.RunSpec{
 			WorkItemID:   id,
 			WorkspaceDir: ws,
 			Command:      verifyCmd,
@@ -774,7 +942,26 @@ func (o *Orchestrator) runCodingAndVerifyLoop(ctx context.Context, id, initialFa
 		}
 
 		if verifyErr != nil {
-			o.finishStep(id, verifyStepID, "failed", res.ExitCode, res.Output)
+			o.finishStep(id, verifyStepID, "failed", res.ExitCode, strings.TrimSpace(res.Output+"\n"+verifyErr.Error()))
+			if errors.Is(verifyErr, sandbox.ErrSandboxUnavailable) {
+				reason := "Docker 沙箱不可用（Fail-Fast 拦截，未降级到本机执行）：" + verifyErr.Error()
+				blockedItem, updErr := o.store.Update(id, func(wi *domain.WorkItem) error {
+					next, err := workflow.VerifySandboxBlocked(workflow.FromWorkItem(*wi))
+					if err != nil {
+						return err
+					}
+					workflow.ApplyToWorkItem(wi, next)
+					wi.VerifyReport = reason
+					wi.BlockedReason = reason
+					wi.PreviewURL = ""
+					wi.PreviewScreenshotURL = ""
+					return nil
+				})
+				if updErr == nil {
+					o.emit(id, blockedItem.Phase, domain.EventError, reason)
+				}
+				return
+			}
 			report := fmt.Sprintf("exit=%d\n%s", res.ExitCode, strings.TrimSpace(res.Output))
 			nextItem, updErr := o.store.Update(id, func(wi *domain.WorkItem) error {
 				next, err := workflow.VerifyFail(workflow.FromWorkItem(*wi))
@@ -847,6 +1034,7 @@ func (o *Orchestrator) runCodingAndVerifyLoop(ctx context.Context, id, initialFa
 			wi.Diff = diff
 			wi.PreviewURL = inst.URL
 			wi.PreviewScreenshotURL = screenshotURL
+			wi.PreviewCaptureWarning = inst.CaptureWarning
 			wi.BlockedReason = ""
 			return nil
 		})
@@ -854,13 +1042,16 @@ func (o *Orchestrator) runCodingAndVerifyLoop(ctx context.Context, id, initialFa
 			_ = o.preview.Stop(id)
 			return
 		}
+		if inst.CaptureDegraded && inst.CaptureWarning != "" {
+			o.emit(id, reviewItem.Phase, domain.EventPreview, "preview screenshot degraded (observable): "+inst.CaptureWarning)
+		}
 		o.emit(id, reviewItem.Phase, domain.EventPreview, fmt.Sprintf("verification passed; ephemeral preview ready at %s", inst.URL))
 		return
 	}
 }
 
 func (o *Orchestrator) handleCodingBlocked(id, reason string) {
-	_ = o.sandbox.Cleanup(context.Background(), id)
+	_ = o.currentSandbox().Cleanup(context.Background(), id)
 	updated, err := o.store.Update(id, func(wi *domain.WorkItem) error {
 		next, err := workflow.CodingBlocked(workflow.FromWorkItem(*wi))
 		if err != nil {
@@ -876,7 +1067,7 @@ func (o *Orchestrator) handleCodingBlocked(id, reason string) {
 }
 
 func (o *Orchestrator) handleFailureToBlocked(id, reason string) {
-	_ = o.sandbox.Cleanup(context.Background(), id)
+	_ = o.currentSandbox().Cleanup(context.Background(), id)
 	_ = o.preview.Stop(id)
 	updated, err := o.store.Update(id, func(wi *domain.WorkItem) error {
 		st := workflow.FromWorkItem(*wi)
@@ -951,11 +1142,20 @@ func (o *Orchestrator) itemArtifactsDir(id string) string {
 	return filepath.Join(o.artifactsDir, id)
 }
 
-func (o *Orchestrator) collectDeliveryArtifacts(ctx context.Context, item domain.WorkItem, ws, mergedSHA string, liveShot []byte, liveContentType string) []domain.WorkItemArtifact {
+func (o *Orchestrator) collectDeliveryArtifacts(
+	ctx context.Context,
+	item domain.WorkItem,
+	ws,
+	mergedSHA string,
+	liveShot []byte,
+	liveContentType string,
+	liveDegraded bool,
+	liveWarning string,
+) ([]domain.WorkItemArtifact, string) {
 	artDir := o.itemArtifactsDir(item.ID)
 	_ = os.RemoveAll(artDir)
 	if err := os.MkdirAll(artDir, 0o755); err != nil {
-		return nil
+		return nil, liveWarning
 	}
 
 	now := time.Now().UTC()
@@ -963,10 +1163,18 @@ func (o *Orchestrator) collectDeliveryArtifacts(ctx context.Context, item domain
 
 	shotData := liveShot
 	shotCType := liveContentType
+	shotDegraded := liveDegraded
+	shotWarning := liveWarning
 	if len(shotData) == 0 {
-		if capData, capType, err := o.preview.CaptureSnapshot(ctx, item.ID, ws, mergedSHA); err == nil && len(capData) > 0 {
-			shotData = capData
-			shotCType = capType
+		snap, err := o.preview.CaptureSnapshot(ctx, item.ID, ws, mergedSHA)
+		if err == nil && len(snap.Data) > 0 {
+			shotData = snap.Data
+			shotCType = snap.ContentType
+			shotDegraded = snap.Degraded
+			shotWarning = snap.Warning
+		} else if err != nil {
+			shotDegraded = true
+			shotWarning = "交付快照生成失败：" + err.Error()
 		}
 	}
 	if len(shotData) > 0 {
@@ -980,14 +1188,20 @@ func (o *Orchestrator) collectDeliveryArtifacts(ctx context.Context, item domain
 		}
 		storedName := "runtime-preview" + ext
 		if writeErr := os.WriteFile(filepath.Join(artDir, storedName), shotData, 0o644); writeErr == nil {
+			title := "运行时真实浏览器截图"
+			if shotDegraded {
+				title = "运行时摘要快照（已降级）"
+			}
 			out = append(out, domain.WorkItemArtifact{
 				ID:          "art-runtime-preview",
 				Name:        storedName,
-				Title:       "运行时界面预览快照",
+				Title:       title,
 				Kind:        "runtime_preview",
 				URL:         fmt.Sprintf("/api/v1/work-items/%s/artifacts/%s", item.ID, storedName),
 				ContentType: artifactContentType(storedName),
 				Size:        int64(len(shotData)),
+				Degraded:    shotDegraded,
+				Note:        shotWarning,
 				CreatedAt:   now,
 			})
 		}
@@ -1064,7 +1278,147 @@ func (o *Orchestrator) collectDeliveryArtifacts(ctx context.Context, item domain
 		})
 	}
 
-	return out
+	return out, shotWarning
+}
+
+func (o *Orchestrator) schedule() {
+	type launchTarget struct {
+		id   string
+		mode domain.Mode
+	}
+
+	o.schedMu.Lock()
+	if o.shuttingDown {
+		o.schedMu.Unlock()
+		return
+	}
+
+	items := o.store.List()
+	activeCount := 0
+	busyPartitions := make(map[string]bool)
+	var queued []domain.WorkItem
+
+	for _, it := range items {
+		if isActivePhase(it.Phase) {
+			activeCount++
+			busyPartitions[partitionKey(it.RepoURL, it.TargetBranch)] = true
+		} else if it.Phase == domain.PhaseQueued {
+			queued = append(queued, it)
+		}
+	}
+
+	sortQueuedItems(queued)
+	maxConc := o.maxConcurrency()
+	activeAgent := o.currentAgent().Name()
+	activeSandbox := o.currentSandbox().Name()
+
+	var toLaunch []launchTarget
+	for _, it := range queued {
+		if activeCount >= maxConc {
+			break
+		}
+		pk := partitionKey(it.RepoURL, it.TargetBranch)
+		if busyPartitions[pk] {
+			continue
+		}
+		var dequeuedMode domain.Mode
+		_, err := o.store.Update(it.ID, func(wi *domain.WorkItem) error {
+			if wi.Phase != domain.PhaseQueued {
+				return domain.ErrConflict
+			}
+			next, err := workflow.Dequeue(workflow.FromWorkItem(*wi))
+			if err != nil {
+				return err
+			}
+			workflow.ApplyToWorkItem(wi, next)
+			wi.QueuePriority = 0
+			wi.QueuePosition = 0
+			wi.AgentAdapter = activeAgent
+			wi.SandboxDriver = activeSandbox
+			dequeuedMode = wi.Mode
+			return nil
+		})
+		if err != nil {
+			continue
+		}
+		activeCount++
+		busyPartitions[pk] = true
+		toLaunch = append(toLaunch, launchTarget{id: it.ID, mode: dequeuedMode})
+	}
+	o.schedMu.Unlock()
+
+	for _, t := range toLaunch {
+		if t.mode == domain.ModeGated {
+			o.emit(t.id, domain.PhaseSpecPending, domain.EventStatus, fmt.Sprintf("dequeued for spec generation (adapter=%s, sandbox=%s)", activeAgent, activeSandbox))
+			o.launchWorker(t.id, o.runGenerateSpec)
+		} else {
+			o.emit(t.id, domain.PhaseCoding, domain.EventStatus, fmt.Sprintf("dequeued for autonomous coding (adapter=%s, sandbox=%s)", activeAgent, activeSandbox))
+			o.launchWorker(t.id, func(runCtx context.Context, workID string) {
+				o.runCodingAndVerifyLoop(runCtx, workID, "", "")
+			})
+		}
+	}
+}
+
+func isActivePhase(p domain.Phase) bool {
+	return !domain.IsTerminalPhase(p) && p != domain.PhaseQueued && p != domain.PhaseDraft
+}
+
+func defaultQueuePriority(t domain.ItemType) int {
+	if t == domain.ItemTypeBugfix {
+		return 10
+	}
+	return 0
+}
+
+func partitionKey(repoURL, targetBranch string) string {
+	repo := strings.TrimSpace(repoURL)
+	if !strings.Contains(repo, "://") && !strings.HasPrefix(repo, "git@") {
+		if abs, err := filepath.Abs(repo); err == nil {
+			repo = abs
+		} else {
+			repo = filepath.Clean(repo)
+		}
+	}
+	branch := strings.TrimSpace(targetBranch)
+	if branch == "" {
+		branch = "main"
+	}
+	return repo + "::" + branch
+}
+
+func sortQueuedItems(items []domain.WorkItem) {
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].QueuePriority != items[j].QueuePriority {
+			return items[i].QueuePriority > items[j].QueuePriority
+		}
+		if !items[i].CreatedAt.Equal(items[j].CreatedAt) {
+			return items[i].CreatedAt.Before(items[j].CreatedAt)
+		}
+		return items[i].ID < items[j].ID
+	})
+}
+
+func attachQueuePositions(items []domain.WorkItem) []domain.WorkItem {
+	var queued []domain.WorkItem
+	for _, it := range items {
+		if it.Phase == domain.PhaseQueued {
+			queued = append(queued, it)
+		}
+	}
+	sortQueuedItems(queued)
+	posByID := make(map[string]int, len(queued))
+	for idx, it := range queued {
+		posByID[it.ID] = idx + 1
+	}
+	for i := range items {
+		if items[i].Phase == domain.PhaseQueued {
+			items[i].QueuePosition = posByID[items[i].ID]
+		} else {
+			items[i].QueuePosition = 0
+		}
+	}
+	return items
 }
 
 func collectChangedPaths(nodes []domain.FileTreeNode, out map[string]bool) {
@@ -1185,7 +1539,7 @@ func (o *Orchestrator) finishStep(id, stepID, status string, exitCode int, outpu
 func buildVerifyCommand(workspaceDir, targetBranch string) string {
 	for _, script := range []string{"verify.sh", "scripts/verify.sh", "test.sh"} {
 		if info, err := os.Stat(filepath.Join(workspaceDir, script)); err == nil && !info.IsDir() {
-			return "bash " + script
+			return fmt.Sprintf("if command -v bash >/dev/null 2>&1; then bash %s; else sh %s; fi", script, script)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(workspaceDir, "verify-status.txt")); err == nil {

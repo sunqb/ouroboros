@@ -164,40 +164,42 @@ func TestPropertyRandomInterleavingsPreserveInvariants(t *testing.T) {
 		for step := 0; step < 40; step++ {
 			var next State
 			var stepErr error
-			switch rng.Intn(14) {
+			switch rng.Intn(17) {
 			case 0:
-				next, stepErr = Start(s)
+				next, stepErr = Enqueue(s)
 			case 1:
-				next, stepErr = ApproveSpec(s)
+				next, stepErr = Dequeue(s)
 			case 2:
-				next, stepErr = StartCoding(s)
+				next, stepErr = ApproveSpec(s)
 			case 3:
+				next, stepErr = StartCoding(s)
+			case 4:
 				commitSeq++
 				next, stepErr = FinishCoding(s, fmt.Sprintf("sha-%d-%d", trial, commitSeq))
-			case 4:
-				next, stepErr = CodingBlocked(s)
 			case 5:
-				next, stepErr = VerifyPass(s)
+				next, stepErr = CodingBlocked(s)
 			case 6:
-				next, stepErr = VerifyFail(s)
+				next, stepErr = VerifyPass(s)
 			case 7:
-				next, stepErr = HumanUnblockRetry(s)
+				next, stepErr = VerifyFail(s)
 			case 8:
-				next, stepErr = HumanRequestChanges(s)
+				next, stepErr = VerifySandboxBlocked(s)
 			case 9:
-				next, stepErr = HumanApproveReview(s, s.VerifiedSHA)
+				next, stepErr = HumanUnblockRetry(s)
 			case 10:
-				next, stepErr = MergeCommit(s)
+				next, stepErr = HumanRequestChanges(s)
 			case 11:
-				next, stepErr = MergeConflictOrFail(s)
+				next, stepErr = HumanApproveReview(s, s.VerifiedSHA)
 			case 12:
-				next, stepErr = CrashRecover(s)
+				next, stepErr = MergeCommit(s)
 			case 13:
-				if rng.Intn(2) == 0 {
-					next, stepErr = Cancel(s)
-				} else {
-					next, stepErr = MarkFailed(s)
-				}
+				next, stepErr = MergeConflictOrFail(s)
+			case 14:
+				next, stepErr = CrashRecover(s)
+			case 15:
+				next, stepErr = Cancel(s)
+			case 16:
+				next, stepErr = MarkFailed(s)
 			}
 			if stepErr == nil {
 				s = next
@@ -206,5 +208,46 @@ func TestPropertyRandomInterleavingsPreserveInvariants(t *testing.T) {
 				t.Fatalf("trial=%d step=%d invariant broken: %v (state=%+v)", trial, step, err, s)
 			}
 		}
+	}
+}
+
+func TestEnqueueDequeueCancelAndSandboxFailFast(t *testing.T) {
+	s := mustStep(t, func() (State, error) { return NewDraft(domain.ModeGated, 2) })
+	s = mustStep(t, func() (State, error) { return Enqueue(s) })
+	if s.Phase != domain.PhaseQueued || s.SandboxLease || s.PreviewActive {
+		t.Fatalf("expected Queued without leases, got %+v", s)
+	}
+	if _, err := ApproveSpec(s); err == nil {
+		t.Fatal("expected ApproveSpec directly from Queued to fail")
+	}
+
+	// Cancel directly from Queued.
+	canceled := mustStep(t, func() (State, error) { return Cancel(s) })
+	if canceled.Phase != domain.PhaseCanceled {
+		t.Fatalf("expected Canceled from Queued, got %s", canceled.Phase)
+	}
+
+	// Dequeue auto -> FinishCoding -> VerifySandboxBlocked.
+	sa := mustStep(t, func() (State, error) { return NewDraft(domain.ModeAuto, 2) })
+	sa = mustStep(t, func() (State, error) { return Enqueue(sa) })
+	sa = mustStep(t, func() (State, error) { return Dequeue(sa) })
+	if sa.Phase != domain.PhaseCoding || !sa.SandboxLease {
+		t.Fatalf("expected Dequeue(auto) -> Coding with lease, got %+v", sa)
+	}
+	sa = mustStep(t, func() (State, error) { return FinishCoding(sa, "sha-sb-1") })
+	sa = mustStep(t, func() (State, error) { return VerifySandboxBlocked(sa) })
+	if sa.Phase != domain.PhaseBlocked || sa.SandboxLease || sa.PreviewActive {
+		t.Fatalf("expected Blocked without leases after VerifySandboxBlocked, got %+v", sa)
+	}
+
+	// QueuedHasNoResources invariant must reject leaked lease in Queued.
+	badQueued := State{
+		Mode:         domain.ModeGated,
+		Phase:        domain.PhaseQueued,
+		SandboxLease: true,
+		MaxRetries:   2,
+	}
+	if err := CheckInvariants(badQueued); err == nil {
+		t.Fatal("expected CheckInvariants to reject Queued with sandboxLease=true")
 	}
 }

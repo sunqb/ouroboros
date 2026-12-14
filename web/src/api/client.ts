@@ -7,6 +7,7 @@ import type {
   HealthResponse,
   ProjectRepo,
   SettingsResponse,
+  UpdateSettingsRequest,
   WorkItem,
   WorkItemEvent,
 } from "./contract";
@@ -39,11 +40,15 @@ export async function getSettings(): Promise<SettingsResponse> {
   return requestJSON<SettingsResponse>("/api/v1/settings");
 }
 
-export async function updateAgentAdapter(agentAdapter: AgentAdapter): Promise<SettingsResponse> {
+export async function updateSettings(payload: UpdateSettingsRequest): Promise<SettingsResponse> {
   return requestJSON<SettingsResponse>("/api/v1/settings", {
     method: "PUT",
-    body: JSON.stringify({ agentAdapter }),
+    body: JSON.stringify(payload),
   });
+}
+
+export async function updateAgentAdapter(agentAdapter: AgentAdapter): Promise<SettingsResponse> {
+  return updateSettings({ agentAdapter });
 }
 
 export async function getWorkItemFiles(id: string): Promise<FileTreeResponse> {
@@ -114,6 +119,12 @@ export async function markFailed(id: string): Promise<WorkItem> {
 
 export async function cancelWorkItem(id: string): Promise<WorkItem> {
   return requestJSON<WorkItem>(`/api/v1/work-items/${encodeURIComponent(id)}/cancel`, {
+    method: "POST",
+  });
+}
+
+export async function prioritizeWorkItem(id: string): Promise<WorkItem> {
+  return requestJSON<WorkItem>(`/api/v1/work-items/${encodeURIComponent(id)}/prioritize`, {
     method: "POST",
   });
 }
